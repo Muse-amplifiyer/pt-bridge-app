@@ -391,108 +391,186 @@ object BridgeLogic {
     data class Declared(val types: List<String>, val prefixes: List<String>)
 
     // Union of what the configured second-source manifests declare,
-    // cached against the exact URL list it was built from. Some
-    // addons split into many manifest URLs (catalog slices) whose
-    // item families differ per slice; a static declaration misses
-    // the families the public default manifest doesn't list, and
-    // the client then never asks the Bridge for those items.
+    // cached against the exact configured URL list it was built
+    // from. Some addons split into many manifest URLs (catalog
+    // slices) whose item families differ per slice; a static
+    // declaration misses the families the public default manifest
+    // doesn't list, and the client then never asks the Bridge for
+    // those items. The user provides ONE url; when its path carries
+    // a /p/<number>/ segment, sibling parts are discovered by
+    // probing p/1, p/2, ... upward (contiguous, capped) and keeping
+    // those that answer with a parseable manifest. Configured URLs
+    // embed the user's config key: never logged, counts only.
+    private data class DeclaredCache(
+        val configured: List<String>,
+        val atMs: Long,
+        val declared: Declared,
+        val partBases: List<String>
+    )
+
     @Volatile
-    private var declaredCache: Triple<List<String>, Long, Declared>? = null
+    private var declaredCache: DeclaredCache? = null
     private val declaredLock = Any()
     private const val DECLARED_TTL_MS = 6L * 60L * 60L * 1000L
+    private const val MAX_PART_PROBES = 32
+    private val PART_SEGMENT_RE = Regex("^(.*/p/)(\\d+)(/.*)?$")
 
     fun declared(prefs: Prefs): Declared {
-        val bases = prefs.secondSourceBases()
+        val configured = prefs.secondSourceBases()
         val cached = declaredCache
-        if (cached != null && cached.first == bases &&
-            System.currentTimeMillis() - cached.second < DECLARED_TTL_MS
+        if (cached != null && cached.configured == configured &&
+            System.currentTimeMillis() - cached.atMs < DECLARED_TTL_MS
         ) {
-            return cached.third
+            return cached.declared
         }
-        // Stale, missing, or the URL list changed: refresh now
-        // (parallel, bounded) so the manifest the client is about
-        // to cache already includes every configured family.
+        // Stale, missing, or the URL changed: refresh now (parallel,
+        // bounded) so the manifest the client is about to cache
+        // already includes every configured family.
         return refreshDeclared(prefs)
     }
 
-    /** Fetch + union second-source declarations. Failures tolerated:
+    /** Discovered second-source part bases (meta lookup order). */
+    fun secondSourcePartBases(prefs: Prefs): List<String> {
+        declared(prefs)
+        return declaredCache?.partBases ?: prefs.secondSourceBases()
+    }
+
+    /** Cached discovered-parts count for the UI, or null if unknown. */
+    fun cachedPartCount(): Int? = declaredCache?.partBases?.size
+
+    private fun fetchDeclared(base: String): Declared? {
+        val res = httpGet(
+            base.trimEnd('/') + "/manifest.json",
+            UA_BROWSER, "application/json",
+            connectMs = 4000, readMs = 8000
+        )
+        if (res.error != null || res.status !in 200..299) return null
+        return try {
+            val m = JSONObject(res.body)
+            fun strings(key: String): List<String> {
+                val arr = m.optJSONArray(key) ?: return emptyList()
+                return (0 until arr.length())
+                    .map { arr.optString(it).trim() }
+                    .filter { it.isNotEmpty() }
+            }
+            Declared(strings("types"), strings("idPrefixes"))
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** Fetch + union second-source declarations, expanding a
+     *  /p/<number>/ URL into its sibling parts. Failures tolerated:
      *  a manifest that doesn't answer contributes nothing, and the
      *  static floor always remains. URLs are never logged. */
-    fun refreshDeclared(prefs: Prefs): Declared {
-        val bases = prefs.secondSourceBases()
+    fun refreshDeclared(prefs: Prefs, force: Boolean = false): Declared {
+        val configured = prefs.secondSourceBases()
         synchronized(declaredLock) {
             val cached = declaredCache
-            if (cached != null && cached.first == bases &&
-                System.currentTimeMillis() - cached.second < DECLARED_TTL_MS
+            if (!force && cached != null && cached.configured == configured &&
+                System.currentTimeMillis() - cached.atMs < DECLARED_TTL_MS
             ) {
-                return cached.third
+                return cached.declared
             }
             val types = LinkedHashSet(STATIC_TYPES)
             val prefixes = LinkedHashSet(STATIC_PREFIXES)
-            if (bases.isNotEmpty()) {
-                val futures = bases.map { base ->
-                    ioPool.submit(object : Callable<Declared?> {
-                        override fun call(): Declared? {
-                            val res = httpGet(
-                                base.trimEnd('/') + "/manifest.json",
-                                UA_BROWSER, "application/json",
-                                connectMs = 4000, readMs = 8000
-                            )
-                            if (res.error != null || res.status !in 200..299) {
-                                return null
-                            }
-                            return try {
-                                val m = JSONObject(res.body)
-                                fun strings(key: String): List<String> {
-                                    val arr = m.optJSONArray(key)
-                                        ?: return emptyList()
-                                    return (0 until arr.length())
-                                        .map { arr.optString(it).trim() }
-                                        .filter { it.isNotEmpty() }
-                                }
-                                Declared(strings("types"), strings("idPrefixes"))
-                            } catch (e: Exception) {
-                                null
-                            }
+            val partBases = mutableListOf<String>()
+            var answered = 0
+
+            fun absorb(base: String, d: Declared?) {
+                if (d == null) return
+                answered++
+                partBases.add(base)
+                types.addAll(d.types)
+                prefixes.addAll(
+                    d.prefixes.filter { it.lowercase() !in LIVE_PREFIXES }
+                )
+            }
+
+            val partMatch = configured.singleOrNull()
+                ?.let { PART_SEGMENT_RE.matchEntire(it.trimEnd('/')) }
+            if (partMatch != null) {
+                // Probe p/1, p/2, ... in parallel batches; numbering
+                // is contiguous, so stop at the first failure after
+                // the last success. Hard cap on probes.
+                val prefix = partMatch.groupValues[1]
+                val suffix = partMatch.groupValues[3]
+                var n = 1
+                var stopped = false
+                while (n <= MAX_PART_PROBES && !stopped) {
+                    val batch = (n until minOf(n + 8, MAX_PART_PROBES + 1))
+                        .map { prefix + it + suffix }
+                    val futures = batch.map { base ->
+                        ioPool.submit(object : Callable<Declared?> {
+                            override fun call(): Declared? =
+                                fetchDeclared(base)
+                        })
+                    }
+                    val results = futures.map { f ->
+                        try {
+                            f.get(20, TimeUnit.SECONDS)
+                        } catch (e: Exception) {
+                            null
                         }
+                    }
+                    for ((base, d) in batch.zip(results)) {
+                        if (d == null) {
+                            if (partBases.isNotEmpty()) {
+                                stopped = true
+                                break
+                            }
+                            // No success yet: keep probing upward.
+                        } else {
+                            absorb(base, d)
+                        }
+                    }
+                    n += batch.size
+                }
+                if (partBases.isEmpty()) {
+                    // Nothing answered: keep the configured URL as
+                    // the sole part so meta lookup still tries it.
+                    partBases.add(configured.single())
+                }
+            } else if (configured.isNotEmpty()) {
+                val futures = configured.map { base ->
+                    ioPool.submit(object : Callable<Declared?> {
+                        override fun call(): Declared? = fetchDeclared(base)
                     })
                 }
-                var answered = 0
-                futures.forEach { f ->
-                    val d = try {
+                val results = futures.map { f ->
+                    try {
                         f.get(20, TimeUnit.SECONDS)
                     } catch (e: Exception) {
                         null
                     }
-                    if (d != null) {
-                        answered++
-                        types.addAll(d.types)
-                        prefixes.addAll(
-                            d.prefixes.filter {
-                                it.lowercase() !in LIVE_PREFIXES
-                            }
-                        )
-                    }
                 }
+                for ((base, d) in configured.zip(results)) absorb(base, d)
+                if (partBases.isEmpty()) partBases.addAll(configured)
+            }
+            if (configured.isNotEmpty()) {
                 LogBuffer.add(
-                    "second-source manifests: $answered/${bases.size} " +
-                        "answered; declaring ${types.size} types, " +
-                        "${prefixes.size} prefixes"
+                    "second-source parts: ${partBases.size} found " +
+                        "($answered manifests answered); declaring " +
+                        "${types.size} types, ${prefixes.size} prefixes"
                 )
             }
             val union = Declared(types.toList(), prefixes.toList())
-            declaredCache = Triple(bases, System.currentTimeMillis(), union)
+            declaredCache = DeclaredCache(
+                configured, System.currentTimeMillis(), union, partBases
+            )
             return union
         }
     }
 
     /** Refresh declarations off the caller's thread (save/startup). */
-    fun refreshDeclaredAsync(prefs: Prefs) {
+    fun refreshDeclaredAsync(
+        prefs: Prefs,
+        onDone: ((Int) -> Unit)? = null
+    ) {
         ioPool.submit(object : Callable<Unit> {
             override fun call() {
-                // Force past the TTL check by clearing only when the
-                // URL list changed; refreshDeclared handles both.
-                refreshDeclared(prefs)
+                refreshDeclared(prefs, force = true)
+                onDone?.invoke(declaredCache?.partBases?.size ?: 0)
             }
         })
     }
@@ -687,7 +765,7 @@ object BridgeLogic {
         )
         val second = SourceAddon(
             2, "Second source addon",
-            prefs.secondSourceBases().map { it.trim().trimEnd('/') }
+            secondSourcePartBases(prefs).map { it.trim().trimEnd('/') }
                 .filter { it.isNotEmpty() }
         )
         // Routing: first-source ids (pt:, and porndb: asked as movie)
@@ -708,7 +786,7 @@ object BridgeLogic {
         diag.hasSourceBase = first.bases.isNotEmpty()
         diag.hasSecondSourceBase = second.bases.isNotEmpty()
         diag.secondSourceUrlCount = second.bases.size
-        val declaredNow = declaredCache?.third
+        val declaredNow = declaredCache?.declared
         diag.declaredTypeCount = declaredNow?.types?.size ?: STATIC_TYPES.size
         diag.declaredPrefixCount =
             declaredNow?.prefixes?.size ?: STATIC_PREFIXES.size

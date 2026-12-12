@@ -56,6 +56,7 @@ class MainActivity : Activity() {
     private lateinit var mainScroll: ScrollView
     private lateinit var sourceField: EditText
     private lateinit var secondSourceField: EditText
+    private lateinit var secondSourceStatus: TextView
     private lateinit var easynewsUserField: EditText
     private lateinit var easynewsPassField: EditText
     private lateinit var easynewsSwitch: Switch
@@ -273,7 +274,7 @@ class MainActivity : Activity() {
                 "Only the Bridge addon needs it."
         )
 
-        label("Second source addon manifest URLs", 18)
+        label("Second source addon manifest URL", 18)
         secondSourceField = field(
             "https://example.com/…/manifest.json",
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI or
@@ -288,13 +289,15 @@ class MainActivity : Activity() {
             "Optional. Paste a second source addon's manifest URL " +
                 "and the Bridge will also provide Usenet streams for " +
                 "its items, searched by each item's title. If that " +
-                "addon is split into several manifest URLs (catalog " +
-                "slices), paste them all, one per line — the Bridge " +
-                "reads what each declares so every item family routes " +
-                "here. After adding or changing these, restart the " +
-                "client or remove and re-add the Bridge addon once so " +
-                "it refreshes the manifest. The URLs stay on this phone."
+                "addon is split into numbered parts (…/p/1/, …/p/2/, " +
+                "…), paste just one part's URL — the Bridge finds " +
+                "the rest itself and reads what each declares so " +
+                "every item family routes here. After adding or " +
+                "changing this, restart the client or remove and " +
+                "re-add the Bridge addon once so it refreshes the " +
+                "manifest. The URL stays on this phone."
         )
+        secondSourceStatus = note("")
 
         label("NNTP providers (fallback order)", 18)
         note(
@@ -1169,6 +1172,9 @@ class MainActivity : Activity() {
             prefs.secondSourceBases()
                 .joinToString("\n") { "$it/manifest.json" }
         )
+        BridgeLogic.cachedPartCount()?.let { count ->
+            if (count > 0) secondSourceStatus.text = "$count part(s) found."
+        }
         easynewsUserField.setText(prefs.easynewsUsername)
         easynewsPassField.setText(prefs.easynewsPassword)
         easynewsSwitch.isChecked = prefs.easynewsEnabled
@@ -1189,7 +1195,17 @@ class MainActivity : Activity() {
         )
         // Learn the declared item families now, so the next Bridge
         // manifest the client fetches already includes them all.
-        BridgeLogic.refreshDeclaredAsync(prefs)
+        BridgeLogic.refreshDeclaredAsync(prefs) { count ->
+            handler.post {
+                secondSourceStatus.text = if (count > 0) {
+                    "$count part(s) found. Restart the client or " +
+                        "remove and re-add the Bridge addon once so " +
+                        "it refreshes the manifest."
+                } else {
+                    ""
+                }
+            }
+        }
 
         prefs.easynewsUsername = easynewsUserField.text.toString().trim()
         prefs.easynewsPassword = easynewsPassField.text.toString().trim()

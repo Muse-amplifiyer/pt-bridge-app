@@ -48,18 +48,20 @@ but category `6000` is not available on Althub; see below.)
    - **Source addon manifest URL** — the same source addon URL you use
      in NuVio/VyseTV. Only the Bridge addon needs it; Usenet Search
      doesn't.
-   - **Second source addon manifest URLs** (optional) — a second source
-     addon's manifest URL, or several (one per line) if that addon is
-     split into multiple installs (catalog slices). The Bridge reads
-     what each manifest declares (item types/prefixes) and unions them
-     into its own manifest, so items from every slice route here; it
-     then provides Usenet streams for those items, searched by each
-     item's title. The URLs may carry that addon's configuration; they
-     are stored only on this phone and never logged (debug shows
-     counts only). **After adding/changing these URLs, restart the
-     client or remove and re-add the Bridge addon in NuVio/VyseTV
-     once** so the client refreshes the manifest and picks up the
-     item families it now answers for.
+   - **Second source addon manifest URL** (optional) — a second source
+     addon's manifest URL. If that addon is split into numbered parts
+     (`…/p/1/`, `…/p/2/`, …), paste just one part's URL: the Bridge
+     probes the sibling parts itself, reads what each manifest
+     declares (item types/prefixes), and unions them into its own
+     manifest, so items from every part route here. It then provides
+     Usenet streams for those items, searched by each item's title.
+     The app shows how many parts were found after saving. The URL
+     may carry that addon's configuration; it is stored only on this
+     phone and never logged (debug shows counts only). **After
+     adding/changing this URL, restart the client or remove and
+     re-add the Bridge addon in NuVio/VyseTV once** so the client
+     refreshes the manifest and picks up the item families it now
+     answers for.
    - **NNTP providers** — your Usenet provider login(s), in fallback
      order (first = primary, use ↑ ↓ to reorder). Needed if you play in
      **NuVio** (it doesn't fall back to its own provider for addon
