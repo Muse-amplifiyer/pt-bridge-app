@@ -207,8 +207,9 @@ class MainActivity : Activity() {
             "Both addons search every enabled indexer. Paste each " +
                 "indexer's API key in its row, switch it on, Save settings. " +
                 "The status line under each one shows its last search " +
-                "outcome. Althub works from your home IP but counts " +
-                "against its 2-IP limit."
+                "outcome. Althub has no adult category — leave Althub " +
+                "off for adult searches (it's for mainstream titles, " +
+                "category blank)."
         )
         indexerListLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -423,7 +424,7 @@ class MainActivity : Activity() {
             }
             editRow.addView(categoryLabel)
             val categoryField = EditText(this).apply {
-                hint = "6000"
+                hint = if (indexer.id == "althub") "blank" else "6000"
                 inputType = InputType.TYPE_CLASS_TEXT or
                     InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
                 isSingleLine = true
@@ -436,6 +437,17 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams(dp(72), ViewGroup.LayoutParams.WRAP_CONTENT)
             )
             block.addView(editRow)
+
+            if (indexer.id == "althub") {
+                val althubNote = TextView(this).apply {
+                    text = "Althub has no adult (6000/XXX) category — " +
+                        "leave Althub off for adult searches. Blank " +
+                        "category = mainstream titles only."
+                    textSize = 12f
+                    alpha = 0.8f
+                }
+                block.addView(althubNote)
+            }
 
             // Line 3: last search outcome for this indexer.
             val statusText = TextView(this).apply {
@@ -566,9 +578,16 @@ class MainActivity : Activity() {
             "Paste the indexer's API key", existing?.apiKey ?: "",
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         )
-        dialogLabel("Category (6000 = XXX, empty = all)")
+        dialogLabel(
+            if (existing?.id == "althub") {
+                "Category (Althub has no adult category — leave empty)"
+            } else {
+                "Category (6000 = XXX, empty = all)"
+            }
+        )
         val categoryField = dialogField(
-            "6000", existing?.category ?: "6000",
+            if (existing?.id == "althub") "blank" else "6000",
+            existing?.category ?: "6000",
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         )
         val enabledSwitch = Switch(this).apply {

@@ -54,6 +54,7 @@ object BridgeLogic {
     private const val MAX_PER_INDEXER = 5
     private const val MAX_STREAMS = 12
     private const val SEARCH_LIMIT = 100
+    private const val DEBUG_TITLES_SHOWN = 10
     private const val SEARCH_CACHE_MS = 60L * 60L * 1000L        // 1h
     private const val NZB_FILE_CACHE_MS = 24L * 60L * 60L * 1000L // 24h
     private const val RATE_LIMIT_COOLDOWN_MS = 10L * 60L * 1000L // 10m
@@ -87,21 +88,42 @@ object BridgeLogic {
 
     /**
      * Status text for a completed search: error, rate limit, zero, or
-     * relevant-of-raw counts. Althub answers refused IPs (its 2-IP slot
-     * limit) as HTTP 200 with zero items, so a persistent zero there
-     * gets that hint instead of looking like "no matches".
+     * relevant-of-raw counts. A zero with a category set gets the
+     * no-category probe result folded in when debug ran one: results
+     * without the category mean that category may not exist on the
+     * indexer (Althub's caps have no 6000/XXX at all) or simply has no
+     * matches; zero both ways points at key/IP limits instead.
      */
     private fun outcomeStatus(
         sourceId: String,
         rawCount: Int,
         keptCount: Int?,
         error: String?,
-        rateLimited: Boolean
+        rateLimited: Boolean,
+        category: String? = null,
+        countNoCat: Int? = null
     ): String = when {
         rateLimited -> "rate limited — cooling down, try again in a few minutes"
         error != null -> "error: $error"
+        rawCount == 0 && countNoCat != null && countNoCat > 0 &&
+            !category.isNullOrBlank() && sourceId == "althub" ->
+            "0 in category $category — $countNoCat results without " +
+                "category; Althub has no adult (6000/XXX) category, so " +
+                "clear its category or leave Althub off for adult searches"
+        rawCount == 0 && countNoCat != null && countNoCat > 0 &&
+            !category.isNullOrBlank() ->
+            "0 in category $category — $countNoCat results without " +
+                "category; that category may not exist on this indexer " +
+                "or has no matches — clear/check the category setting"
+        rawCount == 0 && countNoCat == 0 && sourceId == "althub" ->
+            "0 results — check key / indexer IP limits (Althub: 2-IP slots)"
+        rawCount == 0 && countNoCat == 0 ->
+            "0 results — check key / indexer IP limits"
+        rawCount == 0 && sourceId == "althub" && category?.trim() == "6000" ->
+            "0 results — Althub has no adult (6000/XXX) category; clear " +
+                "its category or leave Althub off for adult searches"
         rawCount == 0 && sourceId == "althub" ->
-            "0 results — if this persists, check Althub IP slots / key"
+            "0 results — check key / indexer IP limits (Althub: 2-IP slots)"
         rawCount == 0 -> "0 results"
         keptCount == null -> "$rawCount results"
         keptCount == 0 -> "0 relevant of $rawCount (wrong titles filtered out)"
@@ -617,7 +639,8 @@ object BridgeLogic {
                     indexer.id,
                     outcomeStatus(
                         indexer.id, outcome.items.size, kept.size,
-                        outcome.error, outcome.rateLimited
+                        outcome.error, outcome.rateLimited,
+                        category = indexer.category
                     )
                 )
             }
@@ -797,7 +820,8 @@ object BridgeLogic {
                     indexer.id,
                     outcomeStatus(
                         indexer.id, outcome.items.size, kept.size,
-                        outcome.error, outcome.rateLimited
+                        outcome.error, outcome.rateLimited,
+                        category = indexer.category
                     )
                 )
                 meta.put(
@@ -951,8 +975,18 @@ object BridgeLogic {
      * indexer in a 10-minute cooldown instead of hammering it. apikey=
      * per the indexers' own docs (api_token was a wrong turn).
      */
-    fun searchIndexer(indexer: Indexer, query: String): SearchOutcome {
+    fun searchIndexer(
+        indexer: Indexer,
+        query: String,
+        updateStatus: Boolean = true
+    ): SearchOutcome {
         val category = indexer.category.trim()
+        // Debug's no-category probe passes updateStatus=false so it
+        // doesn't overwrite the real (categorized) outcome; debug then
+        // records one combined status.
+        fun recordOutcome(text: String) {
+            if (updateStatus) recordStatus(indexer.id, text)
+        }
         val cacheKey = indexer.id + "|" + category + "|" + normalizeQuery(query)
         val cached = searchCache[cacheKey]
         if (cached != null && System.currentTimeMillis() - cached.first < SEARCH_CACHE_MS) {
@@ -960,8 +994,7 @@ object BridgeLogic {
         }
         val cooldownUntil = rateLimitedUntil[indexer.id] ?: 0L
         if (System.currentTimeMillis() < cooldownUntil) {
-            recordStatus(
-                indexer.id,
+            recordOutcome(
                 outcomeStatus(indexer.id, 0, null, null, rateLimited = true)
             )
             return SearchOutcome(emptyList(), 429, "rate limited (cooling down)", true)
@@ -976,8 +1009,7 @@ object BridgeLogic {
             connectMs = 4000, readMs = 8000
         )
         if (res.error != null) {
-            recordStatus(
-                indexer.id,
+            recordOutcome(
                 outcomeStatus(indexer.id, 0, null, "fetch failed: ${res.error}", false)
             )
             return SearchOutcome(emptyList(), 0, "fetch failed: ${res.error}", false)
@@ -985,15 +1017,13 @@ object BridgeLogic {
         if (res.status == 429) {
             rateLimitedUntil[indexer.id] =
                 System.currentTimeMillis() + RATE_LIMIT_COOLDOWN_MS
-            recordStatus(
-                indexer.id,
+            recordOutcome(
                 outcomeStatus(indexer.id, 0, null, null, rateLimited = true)
             )
             return SearchOutcome(emptyList(), 429, "rate limited (HTTP 429)", true)
         }
         if (res.status !in 200..299) {
-            recordStatus(
-                indexer.id,
+            recordOutcome(
                 outcomeStatus(indexer.id, 0, null, "HTTP ${res.status}", false)
             )
             return SearchOutcome(emptyList(), res.status, "HTTP ${res.status}", false)
@@ -1005,9 +1035,11 @@ object BridgeLogic {
             searchCache[cacheKey] = System.currentTimeMillis() to items
         }
         rememberItems(indexer, items)
-        recordStatus(
-            indexer.id,
-            outcomeStatus(indexer.id, items.size, null, error, false)
+        recordOutcome(
+            outcomeStatus(
+                indexer.id, items.size, null, error, false,
+                category = category
+            )
         )
         return SearchOutcome(items, res.status, error, false)
     }
@@ -1036,6 +1068,16 @@ object BridgeLogic {
         out.put("version", VERSION)
         out.put("q", q)
         out.put("queryTerms", JSONArray(Relevance.terms(q)))
+        out.put("searchLimit", SEARCH_LIMIT)
+        out.put("titlesShownPerSource", DEBUG_TITLES_SHOWN)
+        out.put(
+            "note",
+            "rawCount is everything the source returned (up to " +
+                "searchLimit); relevantCount/count is what survived " +
+                "relevance filtering. titles lists only the first " +
+                "$DEBUG_TITLES_SHOWN relevant titles — titlesShown says " +
+                "how many are listed, it is not the total."
+        )
         // NNTP providers, shape only — never credentials.
         out.put("nntpProviders", JSONArray(nntpProvidersDiag(prefs)))
         val indexersJson = JSONObject()
@@ -1044,6 +1086,7 @@ object BridgeLogic {
             val info = JSONObject()
             info.put("enabled", indexer.enabled)
             info.put("hasKey", indexer.apiKey.trim().isNotEmpty())
+            info.put("category", indexer.category.trim())
             val apiBase = indexer.apiUrl.trim().trimEnd('/')
             val caps = httpGet(
                 apiBase + "?t=caps", UA_APP, "application/xml, text/xml, */*",
@@ -1056,23 +1099,60 @@ object BridgeLogic {
             if (indexer.apiKey.trim().isNotEmpty()) {
                 val outcome = searchIndexer(indexer, q)
                 val filtered = Relevance.filter(q, outcome.items) { it.title }
+                // Zero with a category set: probe once without the
+                // category. Results there separate "category doesn't
+                // exist / no matches in it" (e.g. Althub has no
+                // 6000/XXX) from key/IP-limit problems, in one paste.
+                val category = indexer.category.trim()
+                val probe = if (
+                    outcome.items.isEmpty() && outcome.error == null &&
+                    !outcome.rateLimited && category.isNotEmpty()
+                ) {
+                    searchIndexer(
+                        indexer.copy(category = ""), q,
+                        updateStatus = false
+                    )
+                } else {
+                    null
+                }
                 recordStatus(
                     indexer.id,
                     outcomeStatus(
                         indexer.id, outcome.items.size, filtered.kept.size,
-                        outcome.error, outcome.rateLimited
+                        outcome.error, outcome.rateLimited,
+                        category = category,
+                        // Only a clean probe counts as evidence; an
+                        // errored/rate-limited probe proves nothing.
+                        countNoCat = probe
+                            ?.takeIf { it.error == null && !it.rateLimited }
+                            ?.items?.size
                     )
                 )
                 info.put("searchStatus", outcome.status)
                 info.put("error", outcome.error ?: JSONObject.NULL)
                 info.put("rawCount", outcome.items.size)
+                info.put("relevantCount", filtered.kept.size)
                 info.put("filteredCount", filtered.kept.size)
                 info.put("count", filtered.kept.size)
-                info.put("titles", JSONArray(filtered.kept.take(5).map { it.title }))
+                val shownTitles = filtered.kept
+                    .take(DEBUG_TITLES_SHOWN).map { it.title }
+                info.put("titlesShown", shownTitles.size)
+                info.put("titles", JSONArray(shownTitles))
                 info.put(
                     "droppedTitles",
                     JSONArray(filtered.dropped.take(3).map { it.title })
                 )
+                if (probe != null) {
+                    info.put("countNoCat", probe.items.size)
+                    info.put("searchStatusNoCat", probe.status)
+                    info.put("errorNoCat", probe.error ?: JSONObject.NULL)
+                    val shownNoCat = probe.items
+                        .take(DEBUG_TITLES_SHOWN).map { it.title }
+                    info.put("titlesNoCatShown", shownNoCat.size)
+                    info.put("titlesNoCat", JSONArray(shownNoCat))
+                } else {
+                    info.put("countNoCat", JSONObject.NULL)
+                }
             }
             indexersJson.put(indexer.name, info)
         }
@@ -1101,8 +1181,13 @@ object BridgeLogic {
             easy.put("searchStatus", outcome.status)
             easy.put("error", outcome.error ?: JSONObject.NULL)
             easy.put("rawCount", outcome.items.size)
+            easy.put("relevantCount", filtered.kept.size)
             easy.put("filteredCount", filtered.kept.size)
-            easy.put("titles", JSONArray(filtered.kept.take(5).map { it.filename }))
+            easy.put("count", filtered.kept.size)
+            val shownTitles = filtered.kept
+                .take(DEBUG_TITLES_SHOWN).map { it.filename }
+            easy.put("titlesShown", shownTitles.size)
+            easy.put("titles", JSONArray(shownTitles))
             easy.put(
                 "droppedTitles",
                 JSONArray(filtered.dropped.take(3).map { it.filename })

@@ -2,8 +2,9 @@
 
 An Android app that hosts **two Stremio addons** on a spare phone at home —
 no cloud service. Both run at the same time from the one app, and both
-search your Usenet indexers (NZBFinder, Usenet-Crawler, Althub, or any
-Newznab indexer you add) plus, optionally, Easynews itself:
+search your Usenet indexers (NZBFinder, Usenet-Crawler, Althub for
+mainstream titles, or any Newznab indexer you add) plus, optionally,
+Easynews itself:
 
 1. **PornTube Usenet (local)** — resolves PornTube items (`pt:` / `porndb:`
    IDs) to NZB streams. Install it alongside your PornTube addon; open a
@@ -17,7 +18,8 @@ Newznab indexer you add) plus, optionally, Easynews itself:
 Why a phone: NZBFinder blocks cloud/datacenter IPs, so a hosted addon
 (Cloudflare Worker, VPS) can't reach it. Running on a spare phone at home,
 requests to the indexers come from your home IP, which works. (Althub also
-works from home, but counts against its 2-IP limit — keep it to this phone.)
+works from home and counts against its 2-IP limit — keep it to this phone —
+but Althub has no adult category at all; see below.)
 
 ## Install / update
 
@@ -31,9 +33,13 @@ works from home, but counts against its 2-IP limit — keep it to this phone.)
      the ones you use, then **Save settings**. The status line under each
      indexer shows its last search outcome (results count, error, rate
      limited, not configured), so if an indexer is missing from NuVio
-     results you can see why right in the app. **Add custom indexer**
+     results you can see why right in the app. **Althub has no adult
+     category** (its categories are Console/Movies/Audio/PC/TV/Books —
+     no `6000`/XXX), so leave Althub off for adult searches; its preset
+     category is blank for mainstream titles. **Add custom indexer**
      adds any other Newznab indexer (name, API URL — usually ends `/api`
-     — key, category; `6000` = XXX). Edit changes name/URL.
+     — key, category; `6000` = XXX where the indexer has it). Edit
+     changes name/URL.
    - **PornTube manifest URL** — the same PornTube addon URL you use in
      NuVio/VyseTV. Only the PornTube addon needs it; Usenet Search doesn't.
    - **NNTP providers** — your Usenet provider login(s), in fallback
@@ -137,18 +143,29 @@ scheme  login       hostname     port connections
 - The app shows a **debug URL** like
   `http://192.168.1.50:8977/<token>/search/debug/search?q=HouseHumpers`.
   Open it in a browser: per indexer, `capsStatus: 200` plus
-  `rawCount`/`filteredCount` means that indexer is reachable from home,
-  the key works, and you can see what relevance filtering dropped.
+  `rawCount` (everything returned, up to `searchLimit: 100`) and
+  `relevantCount`/`count` (what survived relevance filtering) means
+  that indexer is reachable from home and the key works. `titles`
+  lists only the first 10 relevant titles (`titlesShown` says how
+  many are listed — it is not the total), and `droppedTitles` samples
+  what filtering removed. If a categorized search returns 0, debug
+  automatically probes once without the category and reports
+  `countNoCat` + `titlesNoCat`: results there mean the category may
+  not exist on that indexer or has no matches; 0 both ways points at
+  the key / indexer IP limits.
   `/<token>/debug/movie/pt:prt:1164858.json` shows the full PornTube-item
   resolution per indexer (counts and statuses only, no secrets).
 - **Recent requests** in the app logs every addon request.
 - No search item for a source means it returned nothing relevant (or
   errored / rate-limited) for that title — check its status line. A 429
   puts that indexer in a 10-minute cooldown; the others keep working.
-- **Althub shows 0 results**: Althub limits each key to 2 IP addresses
-  and answers refused IPs with HTTP 200 and zero items. If it persists,
-  check Althub's IP slots (this phone should be the only place the key
-  is used) and that the key is right.
+- **Althub shows 0 results**: Althub has no adult category — its caps
+  list Console/Movies/Audio/PC/TV/Books, no `6000`/XXX — so searching
+  it with category `6000` always returns 0. That is not your key and
+  not IP slots. Leave Althub off for adult searches; with its category
+  blank it only helps for mainstream titles. (Separately, Althub does
+  limit each key to 2 IP addresses, so keep the key to this phone; if
+  even blank-category searches return 0, check the key and IP slots.)
 - Streams listed but won't play in NuVio: add an **NNTP provider** in
   the app (see above), test it, then Save.
 - **"NNTP provider exhausted"** when tapping a stream in NuVio: the

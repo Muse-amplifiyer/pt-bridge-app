@@ -52,7 +52,12 @@ data class Indexer(
         fun presets(): List<Indexer> = listOf(
             Indexer("nzbfinder", "NZBFinder", "https://nzbfinder.ws/api", ""),
             Indexer("crawler", "Usenet-Crawler", "https://www.usenet-crawler.com/api", ""),
-            Indexer("althub", "Althub", "https://api.althub.co.za/api", "")
+            // Althub's caps list no 6000/XXX category at all, so its
+            // preset category is blank (mainstream use), not 6000.
+            Indexer(
+                "althub", "Althub", "https://api.althub.co.za/api", "",
+                category = ""
+            )
         )
     }
 }
