@@ -34,8 +34,9 @@ works from home, but counts against its 2-IP limit — keep it to this phone.)
      NuVio/VyseTV. Only the PornTube addon needs it; Usenet Search doesn't.
    - **NNTP server** — needed if you play in **NuVio** (it doesn't fall
      back to its own Usenet provider for addon streams, so the server has
-     to travel with the stream, e.g. `nntps://user:pass@host:563/5`).
-     Leave empty for **VyseTV**, which falls back to its own provider.
+     to travel with the stream). Leave empty for **VyseTV**, which falls
+     back to its own provider. See [NNTP server format](#nntp-server-format)
+     below, and tap **Test NNTP** after entering it.
    - Port can stay `8977`.
 3. Tap **Save settings**, then **Start server**. Allow notifications if asked.
 4. Tap **Allow unrestricted battery use** and approve it, so Android
@@ -59,6 +60,35 @@ its IP address never changes; otherwise the manifest URLs break when the IP
 changes. The random token in the URLs keeps other devices on your Wi-Fi
 from using the addons — don't share the URLs.
 
+## NNTP server format
+
+```
+nntps://user:pass@news.example.com:563/5
+└─┬─┘  └──┬──┘ └───────┬────────┘ └┬┘ └┬┘
+scheme  login       hostname     port connections
+```
+
+- **Scheme/port**: `nntps://` is SSL, port **563**. `nntp://` is plain,
+  port **119**. They must match — `nntp://…:563` or `nntps://…:119` is
+  the classic typo, and the player reports it as "NNTP provider
+  exhausted". The app fixes that pairing automatically and tells you.
+- **Hostname**: the `news.…` address your provider gave you, exactly as
+  given (the TLS certificate is checked against it).
+- **Login**: your provider username/password. Email-style usernames and
+  special characters (`@`, `:`, `/`, `#`…) in the password are handled —
+  the app encodes them correctly when saving.
+- **Connections** (`/5`): how many simultaneous connections the player
+  may open. Don't exceed your plan's limit — asking for more than the
+  plan allows also looks like exhaustion. The app caps it at 20.
+  Missing pieces are filled in (scheme, port, `/5` default) and reported
+  under the field when you save.
+- **Test NNTP** button: connects to the server from the spare phone,
+  logs in, and reports the exact stage that fails (DNS, connection,
+  TLS, login) — or confirms the login works. Use it before blaming the
+  player: if the test passes, the saved string is good and NuVio should
+  be able to use it; if it fails, the message says what to fix. The
+  password is never shown or logged.
+
 ## Troubleshooting
 
 - The app shows a **debug URL** like
@@ -72,7 +102,24 @@ from using the addons — don't share the URLs.
   rate-limited) for that title — check the debug URL. A 429 puts that
   indexer in a 10-minute cooldown; the others keep working.
 - Streams listed but won't play in NuVio: fill in the **NNTP server** in
-  the app (see above) and tap Save.
+  the app (see above), tap **Test NNTP**, then Save.
+- **"NNTP provider exhausted"** when tapping a stream in NuVio: the
+  player couldn't open a working connection with the server string it
+  was given. In order:
+  1. In PT Bridge, tap **Test NNTP**. It checks the exact saved string
+     against the real server and names the failing stage.
+  2. Format: `nntps://user:pass@news.example.com:563/5` — SSL is
+     `nntps` + port 563, plain is `nntp` + port 119. The app repairs a
+     mismatched pairing on save and says so under the field.
+  3. Credentials: username/password exactly as on your provider account
+     (the test's "login rejected" message shows the server's reply).
+  4. Connections vs plan: the `/5` at the end must not exceed your
+     plan's connection limit; lower it (e.g. `/3`) if in doubt, and
+     close other Usenet apps using the same account.
+  5. Hostname: exactly the `news.…` address from your provider.
+  If the test passes but NuVio still errors, the string and account are
+  proven good from the spare phone — check NuVio is on the same Wi-Fi
+  and retry the stream (a fresh tap re-requests it).
 - If NuVio/VyseTV can't reach the addons: same Wi-Fi? Server running? IP
   changed (DHCP reservation)? Token regenerated (re-paste both URLs)?
 

@@ -74,7 +74,11 @@ class Prefs(context: Context) {
         get() = sp.getString(KEY_PORNTUBE_BASE, "") ?: ""
         set(value) = sp.edit().putString(KEY_PORNTUBE_BASE, value).apply()
 
-    /** Optional NNTP server in Stremio form, e.g. nntps://user:pass@host:563/5 */
+    /**
+     * Optional NNTP server in Stremio form, e.g. nntps://user:pass@host:563/5.
+     * Stored in canonical form when valid (see NntpConfig); kept as entered
+     * when invalid so the user can fix it — streams then omit `servers`.
+     */
     var nntpServer: String
         get() = sp.getString(KEY_NNTP, "") ?: ""
         set(value) = sp.edit().putString(KEY_NNTP, value).apply()

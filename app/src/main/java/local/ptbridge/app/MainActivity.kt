@@ -46,9 +46,12 @@ class MainActivity : Activity() {
     private lateinit var keyField: EditText
     private lateinit var porntubeField: EditText
     private lateinit var nntpField: EditText
+    private lateinit var nntpStatusText: TextView
+    private lateinit var testNntpButton: Button
     private lateinit var portField: EditText
     private lateinit var autostartSwitch: Switch
     private lateinit var logText: TextView
+    private var defaultTextColor: Int = 0
 
     private val handler = Handler(Looper.getMainLooper())
     private var lastLogShown: String = ""
@@ -170,6 +173,7 @@ class MainActivity : Activity() {
             setTypeface(null, Typeface.BOLD)
         }
         add(statusText, 16)
+        defaultTextColor = statusText.currentTextColor
 
         label("PT Bridge addon (PornTube streams) — paste into NuVio/VyseTV Addons")
         bridgeUrlText = urlText()
@@ -221,9 +225,19 @@ class MainActivity : Activity() {
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         )
         note(
-            "Needed if you play in NuVio (it doesn't fall back to its own " +
-                "provider). Leave empty for VyseTV."
+            "Format: nntps://user:pass@news.example.com:563/5 — nntps is SSL " +
+                "(port 563), nntp is plain (port 119). The /5 is how many " +
+                "connections the player may open; don't exceed your plan. " +
+                "Special characters in the password are handled automatically. " +
+                "Needed if you play in NuVio (it doesn't fall back to its own " +
+                "provider); leave empty for VyseTV."
         )
+        testNntpButton = button("Test NNTP", 8) { onTestNntp() }
+        nntpStatusText = TextView(this).apply {
+            textSize = 13f
+            visibility = android.view.View.GONE
+        }
+        add(nntpStatusText, 4)
 
         label("Port")
         portField = field("8977", InputType.TYPE_CLASS_NUMBER)
@@ -234,8 +248,11 @@ class MainActivity : Activity() {
         add(autostartSwitch, 14)
 
         button("Save settings", 14) {
-            saveSettings()
-            toast("Saved")
+            val nntpOk = saveSettings()
+            toast(
+                if (nntpOk) "Saved"
+                else "Saved — but fix the NNTP server (see the message under the field)"
+            )
             if (BridgeService.running && prefs.port != BridgeService.runningPort) {
                 toast("Restart the server to apply the new port")
             }
@@ -492,11 +509,26 @@ class MainActivity : Activity() {
         val base = prefs.porntubeBase
         porntubeField.setText(if (base.isEmpty()) "" else "$base/manifest.json")
         nntpField.setText(prefs.nntpServer)
+        if (prefs.nntpServer.trim().isNotEmpty()) {
+            val parse = NntpConfig.parse(prefs.nntpServer)
+            val server = parse.server
+            when {
+                server != null -> showNntpStatus(
+                    "Saved: ${server.masked()} — tap Test NNTP to verify the login.",
+                    isError = false
+                )
+                parse.error != null -> showNntpStatus(
+                    "Saved NNTP server is not usable: ${parse.error}",
+                    isError = true
+                )
+            }
+        }
         portField.setText(prefs.port.toString())
         autostartSwitch.isChecked = prefs.autostart
     }
 
-    private fun saveSettings() {
+    /** Returns false when an NNTP server is entered but not usable. */
+    private fun saveSettings(): Boolean {
         // The NZBFinder key field is a shortcut editor for the NZBFinder
         // indexer entry; the indexer list stays the source of truth.
         val key = keyField.text.toString().trim()
@@ -514,11 +546,95 @@ class MainActivity : Activity() {
         prefs.saveIndexers(list)
 
         prefs.porntubeBase = normalizePorntubeBase(porntubeField.text.toString())
-        prefs.nntpServer = nntpField.text.toString().trim()
+
+        // Validate/normalize the NNTP string. Valid: store the canonical
+        // form (what streams will carry) and say what was repaired.
+        // Invalid: keep it as entered so it can be fixed, show why, and
+        // streams go out without servers meanwhile.
+        val nntpRaw = nntpField.text.toString()
+        val nntpParse = NntpConfig.parse(nntpRaw)
+        val nntpServer = nntpParse.server
+        val nntpOk: Boolean
+        when {
+            nntpServer != null -> {
+                prefs.nntpServer = nntpServer.toUrl()
+                nntpField.setText(nntpServer.toUrl())
+                showNntpStatus(
+                    (listOf("Saved as ${nntpServer.masked()}") + nntpParse.notes)
+                        .joinToString("\n"),
+                    isError = false
+                )
+                nntpOk = true
+            }
+            nntpParse.error != null -> {
+                prefs.nntpServer = nntpRaw.trim()
+                showNntpStatus(
+                    "NNTP server not usable yet: ${nntpParse.error}",
+                    isError = true
+                )
+                nntpOk = false
+            }
+            else -> {
+                prefs.nntpServer = ""
+                showNntpStatus("", isError = false)
+                nntpOk = true
+            }
+        }
+
         val port = portField.text.toString().trim().toIntOrNull()
         prefs.port = if (port != null && port in 1024..65535) port else Prefs.DEFAULT_PORT
         portField.setText(prefs.port.toString())
         prefs.autostart = autostartSwitch.isChecked
+        return nntpOk
+    }
+
+    private fun showNntpStatus(text: String, isError: Boolean) {
+        nntpStatusText.text = text
+        nntpStatusText.setTextColor(
+            if (isError) 0xFFB00020.toInt() else defaultTextColor
+        )
+        nntpStatusText.visibility =
+            if (text.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
+    }
+
+    /**
+     * Prove the entered NNTP string + account against the real server
+     * from this phone, before NuVio ever sees it. The exact string being
+     * tested is saved (canonical form) so a pass means the saved value
+     * is the good one. The password is never shown or logged.
+     */
+    private fun onTestNntp() {
+        val parse = NntpConfig.parse(nntpField.text.toString())
+        val server = parse.server
+        if (server == null) {
+            showNntpStatus(
+                parse.error?.let { "NNTP server not usable yet: $it" }
+                    ?: "Enter an NNTP server first, e.g. ${NntpConfig.EXAMPLE}",
+                isError = true
+            )
+            return
+        }
+        prefs.nntpServer = server.toUrl()
+        nntpField.setText(server.toUrl())
+        testNntpButton.isEnabled = false
+        showNntpStatus(
+            "Testing connection to ${server.host}:${server.port}…",
+            isError = false
+        )
+        Thread {
+            val result = NntpConfig.test(server)
+            handler.post {
+                if (isFinishing) return@post
+                testNntpButton.isEnabled = true
+                val prefix =
+                    if (parse.notes.isEmpty()) "" else parse.notes.joinToString("\n") + "\n"
+                showNntpStatus(prefix + result.message, isError = !result.ok)
+                LogBuffer.add(
+                    "NNTP test ${server.scheme}://${server.host}:${server.port} -> " +
+                        if (result.ok) "OK" else "failed"
+                )
+            }
+        }.start()
     }
 
     // ------------------------------------------------------------------

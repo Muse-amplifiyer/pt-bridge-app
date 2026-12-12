@@ -30,15 +30,16 @@ import java.util.concurrent.TimeUnit
  *    release requests its stream: the exact NZB, fileIdx resolved.
  *
  * Streams NEVER carry fileMustInclude. `servers` is only sent when the
- * user entered an NNTP server (VyseTV falls back to its own provider;
- * NuVio does not, so NuVio playback needs it filled in).
+ * user entered a valid NNTP server (see NntpConfig — the string is
+ * validated/normalized, never passed through raw; VyseTV falls back to
+ * its own provider, NuVio does not, so NuVio playback needs it filled in).
  */
 object BridgeLogic {
 
-    const val VERSION = "1.1.0"
+    const val VERSION = "1.1.1"
 
     // Indexers ask for a User-Agent that represents the application.
-    private const val UA_APP = "pt-bridge-app/1.1"
+    private const val UA_APP = "pt-bridge-app/1.1.1"
     private const val UA_BROWSER =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -60,6 +61,10 @@ object BridgeLogic {
     private val rateLimitedUntil = ConcurrentHashMap<String, Long>()
     // "indexerId|guid" (or enclosure URL) -> item, for stream title/size.
     private val itemByRef = ConcurrentHashMap<String, NzbItem>()
+    // Last invalid NNTP setting warned about, so the log warns once per
+    // distinct bad value instead of on every stream request.
+    private val lastNntpWarned =
+        java.util.concurrent.atomic.AtomicReference<String?>(null)
 
     private val ioPool = Executors.newCachedThreadPool()
     private val resolvePool = Executors.newFixedThreadPool(MAX_STREAMS)
@@ -92,6 +97,12 @@ object BridgeLogic {
         var enabledIndexers: Int = 0
         var hasBase: Boolean = false
         var hasNntp: Boolean = false
+        // NNTP shape only (scheme/host/port/connections) — never credentials.
+        var nntpScheme: String? = null
+        var nntpHost: String? = null
+        var nntpPort: Int? = null
+        var nntpConnections: Int? = null
+        var nntpError: String? = null
         var metaOk: Boolean = false
         var releaseName: String? = null
         var queries: List<String> = emptyList()
@@ -110,6 +121,11 @@ object BridgeLogic {
             o.put("enabledIndexers", enabledIndexers)
             o.put("hasPorntubeBase", hasBase)
             o.put("hasNntpServer", hasNntp)
+            nntpScheme?.let { o.put("nntpScheme", it) }
+            nntpHost?.let { o.put("nntpHost", it) }
+            nntpPort?.let { o.put("nntpPort", it) }
+            nntpConnections?.let { o.put("nntpConnections", it) }
+            nntpError?.let { o.put("nntpError", it) }
             o.put("metaOk", metaOk)
             releaseName?.let { o.put("releaseName", it) }
             o.put("queries", JSONArray(queries))
@@ -123,6 +139,38 @@ object BridgeLogic {
             o.put("notes", JSONArray(notes))
             return o
         }
+    }
+
+    /**
+     * The canonical `servers` value for streams, or "" when the NNTP
+     * setting is unset or invalid. An invalid setting is logged once per
+     * distinct value (error text only, no secrets) and streams go out
+     * without servers instead of with a broken value that the player
+     * would report as an exhausted provider.
+     */
+    private fun nntpServersValue(
+        prefs: Prefs,
+        parse: NntpParse = NntpConfig.parse(prefs.nntpServer)
+    ): String {
+        val server = parse.server
+        if (server != null) return server.toUrl()
+        if (parse.error != null && lastNntpWarned.getAndSet(prefs.nntpServer) != prefs.nntpServer) {
+            LogBuffer.add(
+                "NNTP server setting invalid — streams sent without servers. ${parse.error}"
+            )
+        }
+        return ""
+    }
+
+    private fun fillNntpDiag(diag: Diag, parse: NntpParse) {
+        val server = parse.server
+        if (server != null) {
+            diag.nntpScheme = server.scheme
+            diag.nntpHost = server.host
+            diag.nntpPort = server.port
+            diag.nntpConnections = server.connections
+        }
+        diag.nntpError = parse.error
     }
 
     // ------------------------------------------------------------------
@@ -199,14 +247,16 @@ object BridgeLogic {
             return empty
         }
         val base = prefs.porntubeBase.trim().trimEnd('/')
-        val nntp = prefs.nntpServer.trim()
+        val nntpParse = NntpConfig.parse(prefs.nntpServer)
+        val nntp = nntpServersValue(prefs, nntpParse)
         val indexers = prefs.enabledIndexers()
         if (diag != null) {
             diag.hasNzbFinderKey =
                 prefs.indexers().any { it.id == "nzbfinder" && it.apiKey.trim().isNotEmpty() }
             diag.enabledIndexers = indexers.size
             diag.hasBase = base.isNotEmpty()
-            diag.hasNntp = nntp.isNotEmpty()
+            diag.hasNntp = prefs.nntpServer.trim().isNotEmpty()
+            fillNntpDiag(diag, nntpParse)
         }
         if (base.isEmpty()) {
             diag?.notes?.add("PornTube URL not set in the app")
@@ -415,7 +465,8 @@ object BridgeLogic {
             stream.put("behaviorHints", hints)
         }
         // VyseTV falls back to its own configured provider when servers is
-        // absent; NuVio does not, so send it whenever the user entered one.
+        // absent; NuVio does not, so send it whenever a valid one is set.
+        // The value arrives here already validated/normalized (or empty).
         if (nntp.isNotEmpty()) {
             stream.put("servers", JSONArray(listOf(nntp)))
         }
@@ -567,7 +618,7 @@ object BridgeLogic {
             item = item,
             nzbUrl = nzbUrl,
             file = file,
-            nntp = prefs.nntpServer.trim(),
+            nntp = nntpServersValue(prefs),
             fallbackTitle = fallbackTitle
         )
         return JSONObject().put("streams", JSONArray(listOf(stream)))
@@ -664,6 +715,19 @@ object BridgeLogic {
         val out = JSONObject()
         out.put("version", VERSION)
         out.put("q", q)
+        // NNTP shape only — scheme/host/port/connections, never credentials.
+        val nntpParse = NntpConfig.parse(prefs.nntpServer)
+        val nntpJson = JSONObject()
+        nntpJson.put("set", prefs.nntpServer.trim().isNotEmpty())
+        val nntpServer = nntpParse.server
+        if (nntpServer != null) {
+            nntpJson.put("scheme", nntpServer.scheme)
+            nntpJson.put("host", nntpServer.host)
+            nntpJson.put("port", nntpServer.port)
+            nntpJson.put("connections", nntpServer.connections)
+        }
+        nntpParse.error?.let { nntpJson.put("error", it) }
+        out.put("nntp", nntpJson)
         val indexersJson = JSONObject()
         val configured = prefs.indexers().filter { it.apiUrl.trim().isNotEmpty() }
         for (indexer in configured) {
