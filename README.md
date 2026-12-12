@@ -256,7 +256,9 @@ scheme  login       hostname     port connections
   inside them; for Easynews, `thumbUrlShape` shows the masked
   structure of its thumbnail base (scheme, masked host, segment
   lengths — never the address) plus per-variant attempt statuses
-  (`imgVariantAttempts`). For
+  (`imgVariantAttempts`). Easynews preview addresses are tried in
+  several constructions (reference form first); the working one is
+  remembered, and debug names it by index only (`imgVariant`). For
   Easynews it reports HTTP status, `rawCount` vs `parsedCount`,
   `resultsTotal`, the first item's field names (`itemKeys`, names
   only), and a redacted `shapeHint` when a 200 response

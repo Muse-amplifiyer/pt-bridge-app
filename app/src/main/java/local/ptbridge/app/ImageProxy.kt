@@ -174,10 +174,12 @@ object ImageProxy {
     /**
      * Try the entry's constructions in order, preferred variant for
      * the source first. Each failure already recorded its reason;
-     * the final reason stands when all fail. For Easynews, a 400
-     * with Basic Auth also retries that construction without auth
-     * (auth need is unverified; a public thumbnail host may reject
-     * the header). Bounded: at most the caller's list + one retry.
+     * the final reason stands when all fail. For Easynews, the
+     * reference construction (v1) failing 4xx with Basic Auth also
+     * retries without auth (auth need is unverified; a public
+     * thumbnail host may reject the header, and 404-with-auth vs
+     * 200-without discriminates that from a wrong pattern).
+     * Bounded: at most the caller's list + one retry.
      */
     private fun fetchVariants(prefs: Prefs, entry: Entry): Image? {
         val preferred = preferredVariant[entry.sourceId]
@@ -201,7 +203,7 @@ object ImageProxy {
                 return first.image
             }
             if (entry.authKind == AuthKind.EASYNEWS &&
-                first.status == 400
+                index == 0 && first.status in 400..499
             ) {
                 val retry = fetchUpstream(
                     prefs, entry, url, sendAuth = false

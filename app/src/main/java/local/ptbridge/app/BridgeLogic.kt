@@ -46,7 +46,7 @@ import java.util.concurrent.TimeUnit
  */
 object BridgeLogic {
 
-    const val VERSION = "1.4.5"
+    const val VERSION = "1.4.6"
 
     /**
      * Search release id prefix. Must NOT start with another addon's
@@ -2853,6 +2853,7 @@ object BridgeLogic {
             )
             easy.put("firstHashLength", outcome.firstHashLength)
             easy.put("firstSlugLength", outcome.firstSlugLength)
+            easy.put("firstIdLength", outcome.firstIdLength)
             val attempts = ImageProxy.lastAttempts
             easy.put(
                 "imgVariantAttempts",

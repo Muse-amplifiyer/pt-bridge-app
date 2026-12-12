@@ -24,17 +24,22 @@ import java.util.concurrent.ConcurrentHashMap
  * Download URL: {downURL}/{dlFarm}/{dlPort}/{hash}{ext}/{title}{ext},
  * fetched with the same Basic Auth header.
  *
- * Thumbnails: the response carries a top-level "thumbURL" base;
- * per the reference addons' createThumbnailUrl (Easynews++ and the
- * original Easynews addon it forked from, which does use it) the
- * preview for an item is {thumbURL}{first 3 chars of hash}/
- * pr-{hash}.jpg/th-{slug}.jpg where hash is field "0" and slug
- * field "10", concatenated directly with no added slash and no
- * slug encoding. Live test returned upstream 400 for a variant
- * that normalized the base slash and percent-encoded the slug, so
- * the proxy tries ordered constructions (reference-exact first)
- * and remembers which one works. Auth need is unverified; the
- * proxy sends Basic Auth server-side, harmless if public.
+ * Thumbnails: the response carries a top-level "thumbURL" base
+ * (live shape: https://<2-char label>.easynews.com/thumbnails- ,
+ * a dash-prefix the hash shard completes). Per the reference
+ * addons' createThumbnailUrl (Easynews++ dead code; the original
+ * sleeyax addon, which does use it for episode thumbnails) the
+ * preview is {thumbURL}{first 3 chars of hash}/pr-{hash}.jpg/
+ * th-{slug}.jpg with hash field "0" (45 chars live) and slug
+ * field "10", concatenated directly, slug RAW/unencoded. Earlier
+ * builds never actually tried the raw slug (strict/loose encoding
+ * only) and got upstream 400/404, so the proxy now tries ordered
+ * constructions: reference-exact raw first, encoding permutations,
+ * hash forms (field "0" minus a 4-char suffix; field "0" plus the
+ * separate "id" suffix that download URLs append), pr-only,
+ * th-only, alternate segment order, id-field-as-hash. Auth need
+ * is unverified; the proxy sends Basic Auth server-side and
+ * retries the reference construction without it on 4xx.
  * When thumbURL is absent, parsing falls back to defensive: any
  * item field whose name hints thumbnail/preview/image/poster and
  * whose value is an http(s) URL. Thumbnail URLs are only ever
@@ -100,7 +105,9 @@ object Easynews {
         // Lengths of the first item's hash (field "0") and slug
         // (field "10"); lengths only, never the values.
         val firstHashLength: Int = 0,
-        val firstSlugLength: Int = 0
+        val firstSlugLength: Int = 0,
+        // Length of the first item's "id" suffix field; length only.
+        val firstIdLength: Int = 0
     )
 
     // normalized query -> (timestamp, items). Download URLs inside carry
@@ -210,7 +217,8 @@ object Easynews {
             hasThumbUrl = parsed.hasThumbUrl,
             thumbUrlShape = parsed.thumbUrlShape,
             firstHashLength = parsed.firstHashLength,
-            firstSlugLength = parsed.firstSlugLength
+            firstSlugLength = parsed.firstSlugLength,
+            firstIdLength = parsed.firstIdLength
         )
         cache[cacheKey] = System.currentTimeMillis() to outcome
         return outcome
@@ -227,7 +235,8 @@ object Easynews {
         val hasThumbUrl: Boolean = false,
         val thumbUrlShape: String? = null,
         val firstHashLength: Int = 0,
-        val firstSlugLength: Int = 0
+        val firstSlugLength: Int = 0,
+        val firstIdLength: Int = 0
     )
 
     private val THUMB_KEY_HINTS = listOf(
@@ -262,36 +271,64 @@ object Easynews {
 
     /**
      * Ordered preview URL constructions from the top-level thumbURL
-     * base. Reference clients concatenate directly:
-     * {thumbURL}{hash[0..3]}/pr-{hash}.jpg/th-{slug}.jpg — thumbURL
-     * may be a prefix the shard completes (e.g. ending in "-"), so
-     * inserting a slash can break it, and the slug is unencoded
-     * there. A slash-normalized, percent-encoded variant returned
-     * upstream 400 live, so try reference-exact first, then the
-     * encoding/slash permutations, then pr-only. The proxy bounds
-     * attempts, caches bytes, and remembers the working variant.
+     * base (live shape ".../thumbnails-", a dash-prefix the shard
+     * completes). Reference clients concatenate directly with the
+     * slug RAW: {thumbURL}{hash[0..3]}/pr-{hash}.jpg/th-{slug}.jpg.
+     * Encoded-slug forms returned upstream 400/404 live, and the
+     * raw form was never tried, so it leads. Hash identity is the
+     * other unknown: field "0" is 45 chars live, while download
+     * URLs append a separate 4-char "id" suffix to the hash, so
+     * hash-minus-4 and hash-plus-id forms follow, then pr-only,
+     * th-only, alternate segment order, and id-as-hash. Bounded
+     * at 10; the proxy tries in order, caches bytes, and
+     * remembers the working variant per source.
      */
     internal fun thumbnailVariants(
         thumbBase: String,
         hash: String,
-        slug: String
+        slug: String,
+        idSuffix: String = ""
     ): List<String> {
         if (thumbBase.isEmpty() || hash.length < 3 || slug.isEmpty()) {
             return emptyList()
         }
-        val rawBase = thumbBase.trim()
-        val slashBase = rawBase.trimEnd('/') + "/"
+        val base = thumbBase.trim()
         val shard = hash.take(3)
         val enc = NntpConfig.pctEncode(slug)
         val loose = looseEncode(slug)
-        return listOf(
-            "$rawBase$shard/pr-$hash.jpg/th-$enc.jpg",
-            "$slashBase$shard/pr-$hash.jpg/th-$enc.jpg",
-            "$rawBase$shard/pr-$hash.jpg/th-$loose.jpg",
-            "$slashBase$shard/pr-$hash.jpg/th-$loose.jpg",
-            "$rawBase$shard/pr-$hash.jpg",
-            "$slashBase$shard/pr-$hash.jpg"
-        ).distinct()
+        val shortHash = if (hash.length > 20) hash.dropLast(4) else ""
+        val longHash = if (idSuffix.isNotEmpty() &&
+            !hash.endsWith(idSuffix)
+        ) {
+            hash + idSuffix
+        } else {
+            ""
+        }
+        fun full(h: String, s: String): String =
+            "$base${h.take(3)}/pr-$h.jpg/th-$s.jpg"
+        val variants = mutableListOf(
+            full(hash, slug),          // v1 reference-exact, raw slug
+            full(hash, enc),           // v2 strict-encoded slug
+            full(hash, loose),         // v3 loose-encoded slug
+            "$base$shard/pr-$hash.jpg" // v6 pr-only (filled below)
+        )
+        // Insert hash-form variants before pr-only, keeping the
+        // documented order: v4 short hash, v5 hash+id.
+        val hashForms = mutableListOf<String>()
+        if (shortHash.isNotEmpty()) hashForms.add(full(shortHash, slug))
+        if (longHash.isNotEmpty()) hashForms.add(full(longHash, slug))
+        variants.addAll(3, hashForms)
+        if (shortHash.isNotEmpty()) {
+            variants.add("$base${shortHash.take(3)}/pr-$shortHash.jpg")
+        }
+        variants.add("$base$shard/th-$slug.jpg") // th-only
+        variants.add(
+            "$base$shard/th-$slug.jpg/pr-$hash.jpg"
+        ) // alternate segment order
+        if (idSuffix.length >= 3 && idSuffix != hash) {
+            variants.add(full(idSuffix, slug)) // id field as hash
+        }
+        return variants.distinct().take(10)
     }
 
     /** First (reference-exact) construction, or "" when missing. */
@@ -454,7 +491,8 @@ object Easynews {
                     NntpConfig.pctEncode(title + ext)
                 val variants = thumbnailVariants(
                     thumbBase, hash,
-                    file.optString("10").trim().ifEmpty { title }
+                    file.optString("10").trim().ifEmpty { title },
+                    file.optString("id").trim()
                 ).ifEmpty { listOf(thumbnailOf(file)).filter { it.isNotEmpty() } }
                 items.add(
                     Item(
@@ -502,7 +540,8 @@ object Easynews {
             hasThumbUrl = thumbBase.isNotEmpty(),
             thumbUrlShape = thumbUrlShape(thumbBase),
             firstHashLength = firstItem?.optString("0")?.trim()?.length ?: 0,
-            firstSlugLength = firstItem?.optString("10")?.trim()?.length ?: 0
+            firstSlugLength = firstItem?.optString("10")?.trim()?.length ?: 0,
+            firstIdLength = firstItem?.optString("id")?.trim()?.length ?: 0
         )
     }
 

@@ -260,11 +260,12 @@ class DisplayNameTest {
 
     @Test
     fun easynewsThumbnailConstruction() {
-        // Reference-exact concatenation first: thumbURL may be a
-        // prefix the shard completes, so no slash is inserted.
+        // Reference-exact concatenation first, slug RAW: thumbURL
+        // is a dash-prefix the shard completes, no slash inserted,
+        // no slug encoding (the form earlier builds never tried).
         assertEquals(
             "https://example.com/thumbnails-abc/pr-abcdef.jpg/" +
-                "th-My%20Title%20%282002%29.jpg",
+                "th-My Title (2002).jpg",
             Easynews.constructedThumbnail(
                 "https://example.com/thumbnails-", "abcdef",
                 "My Title (2002)"
@@ -284,42 +285,45 @@ class DisplayNameTest {
 
     @Test
     fun easynewsThumbnailVariantsOrdered() {
+        val hash = "a".repeat(45)
         val variants = Easynews.thumbnailVariants(
-            "https://example.com/thumbnails-", "abcdef",
-            "My Title (2002)"
+            "https://example.com/thumbnails-", hash,
+            "My Title (2002)", "wxyz"
         )
-        // Reference concat, slash-normalized, loose-slug forms,
-        // then pr-only; all distinct and bounded.
+        // Raw, strict-encoded, loose-encoded, short-hash,
+        // hash+id, pr-only, pr-only-short, th-only, alternate
+        // order, id-as-hash. Distinct and bounded at 10.
+        assertEquals(10, variants.size)
         assertEquals(
-            "https://example.com/thumbnails-abc/pr-abcdef.jpg/" +
-                "th-My%20Title%20%282002%29.jpg",
+            "https://example.com/thumbnails-aaa/pr-$hash.jpg/" +
+                "th-My Title (2002).jpg",
             variants[0]
         )
+        assertTrue(variants[1].contains("th-My%20Title%20%282002%29.jpg"))
+        assertTrue(variants[2].contains("th-My%20Title%20(2002).jpg"))
+        assertTrue(variants[3].contains("pr-${"a".repeat(41)}.jpg/"))
+        assertTrue(variants[4].contains("pr-${hash}wxyz.jpg/"))
         assertEquals(
-            "https://example.com/thumbnails-/abc/pr-abcdef.jpg/" +
-                "th-My%20Title%20%282002%29.jpg",
-            variants[1]
+            "https://example.com/thumbnails-aaa/pr-$hash.jpg",
+            variants[5]
         )
-        assertEquals(
-            "https://example.com/thumbnails-abc/pr-abcdef.jpg/" +
-                "th-My%20Title%20(2002).jpg",
-            variants[2]
+        assertTrue(variants[6].endsWith("pr-${"a".repeat(41)}.jpg"))
+        assertTrue(variants[7].endsWith("/th-My Title (2002).jpg"))
+        assertTrue(
+            variants[8].contains("/th-My Title (2002).jpg/pr-")
         )
-        assertEquals(
-            "https://example.com/thumbnails-abc/pr-abcdef.jpg",
-            variants[4]
-        )
+        assertTrue(variants[9].contains("thumbnails-wxy/pr-wxyz.jpg/"))
         assertEquals(variants.size, variants.distinct().size)
-        assertTrue(variants.size <= 6)
-        // Slash-ready base collapses duplicate constructions.
-        val slashy = Easynews.thumbnailVariants(
+        // Short hash / no id suffix: hash forms collapse away.
+        val simple = Easynews.thumbnailVariants(
             "https://example.com/thumbs/", "abcdef", "x"
         )
         assertEquals(
             "https://example.com/thumbs/abc/pr-abcdef.jpg/th-x.jpg",
-            slashy[0]
+            simple[0]
         )
-        assertEquals(slashy.size, slashy.distinct().size)
+        assertEquals(simple.size, simple.distinct().size)
+        assertTrue(simple.size <= 10)
         assertEquals(
             "a%20b'c(d)[e]",
             Easynews.looseEncode("a b'c(d)[e]")
