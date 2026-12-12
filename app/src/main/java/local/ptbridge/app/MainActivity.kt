@@ -268,11 +268,11 @@ class MainActivity : Activity() {
                 "source answers as its own row (one per indexer, plus " +
                 "Easynews if enabled); every release is its own item " +
                 "with a preview screenshot when the source provides " +
-                "one — open a row to browse that source as a grid, " +
-                "tap a release to play it. After updating the app, " +
-                "restart the client or remove and re-add the Usenet " +
-                "Search addon once so it picks up the per-source " +
-                "catalogs."
+                "one — scroll to a row's end for its See All grid " +
+                "where the client offers one, tap a release to play " +
+                "it. After updating the app, restart the client or " +
+                "remove and re-add the Usenet Search addon once so " +
+                "it refreshes the manifest (catalogs and item IDs)."
         )
 
         label("Indexers", 18)

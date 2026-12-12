@@ -26,6 +26,10 @@ import kotlin.math.ceil
  *    3+ terms need at least ceil(70%) matched.
  *  - Function words (the, with, my, ...) are ignored so natural
  *    phrasing does not make an otherwise matching title irrelevant.
+ *  - "web" is a content word ("Love is in the web"), not a quality
+ *    tag: only the WEB-DL/WEBRip tag shapes are stripped, before
+ *    tokenizing, so a query term "web" matches a title word "web"
+ *    but never the WEB-DL tag on an unrelated release.
  *  - If a 3+ term query would otherwise return nothing, a limited
  *    fallback keeps the closest titles matching at least half the
  *    terms. One- and two-term searches never relax: no results still
@@ -36,7 +40,7 @@ object Relevance {
 
     private val STOPWORDS = setOf(
         "xxx", "1080p", "720p", "480p", "2160p", "4k", "hevc", "x265",
-        "x264", "h264", "h265", "mp4", "mkv", "avi", "wmv", "web",
+        "x264", "h264", "h265", "mp4", "mkv", "avi", "wmv",
         "webdl", "webrip", "bluray", "bdrip", "hd", "sd", "uhd",
         "proper", "repack", "internal",
         // Conservative function words only. Content words that happen
@@ -67,6 +71,9 @@ object Relevance {
      * digit; a run mixing CJK and non-CJK is split at the script
      * boundary, and CJK runs longer than [CJK_CHUNK] are chunked.
      */
+    /** WEB-DL / WEBRip quality tags in any separator shape. */
+    private val WEB_TAG = Regex("(?i)\\bweb[-._ ]?(dl|rip)\\b")
+
     fun terms(text: String): List<String> {
         val seen = LinkedHashSet<String>()
         val run = StringBuilder()
@@ -94,7 +101,7 @@ object Relevance {
             runCjk = null
         }
 
-        for (c in text.lowercase()) {
+        for (c in WEB_TAG.replace(text, " ").lowercase()) {
             if (!c.isLetterOrDigit()) {
                 flush()
                 continue

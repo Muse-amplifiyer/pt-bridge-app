@@ -83,7 +83,7 @@ class SearchCatalogTest {
             .encodeToString("j:{}".toByteArray(Charsets.UTF_8))
         assertNull(
             BridgeLogic.searchStreamShapeError(
-                "ptsearch:nzbfinder:rel:$payload"
+                "nzbsearch:nzbfinder:rel:$payload"
             )
         )
         assertEquals(
@@ -92,12 +92,18 @@ class SearchCatalogTest {
         )
         assertEquals(
             "bad id shape",
-            BridgeLogic.searchStreamShapeError("ptsearch:nzbfinder:rel")
+            BridgeLogic.searchStreamShapeError("nzbsearch:nzbfinder:rel")
+        )
+        // Legacy prefix ids (cached items) are still accepted.
+        assertNull(
+            BridgeLogic.searchStreamShapeError(
+                "ptsearch:nzbfinder:rel:$payload"
+            )
         )
         assertEquals(
             "bad payload encoding",
             BridgeLogic.searchStreamShapeError(
-                "ptsearch:nzbfinder:rel:!!!not-base64!!!"
+                "nzbsearch:nzbfinder:rel:!!!not-base64!!!"
             )
         )
     }
@@ -109,9 +115,59 @@ class SearchCatalogTest {
         assertEquals(
             "easynews",
             BridgeLogic.searchReleaseSourceId(
-                "ptsearch:easynews:rel:$payload"
+                "nzbsearch:easynews:rel:$payload"
             )
         )
         assertNull(BridgeLogic.searchReleaseSourceId("mp-pack:1:1"))
+    }
+}
+
+class RelevanceWebTermTest {
+
+    @Test
+    fun webIsAContentTermNotAQualityTag() {
+        assertEquals(
+            listOf("love", "web"),
+            Relevance.terms("love is in the web")
+        )
+        // WEB-DL tag shapes never produce a "web" term.
+        assertEquals(
+            listOf("love", "blind", "s02e07"),
+            Relevance.terms("Love.Is.Blind.S02E07.1080p.WEB-DL.H.264")
+        )
+        assertTrue(
+            "web" !in Relevance.terms("Scene.Title.1080p.WEBRip.x265")
+        )
+        assertTrue(
+            "web" !in Relevance.terms("Scene.Title.WEB.DL.720p")
+        )
+    }
+
+    @Test
+    fun loveWebQueryKeepsExactTitleDropsWebDlNoise() {
+        val queryTerms = Relevance.terms("love is in the web")
+        assertTrue(
+            Relevance.keeps(queryTerms, "Love is in the web (2002).mkv")
+        )
+        assertTrue(
+            Relevance.keeps(
+                queryTerms, "Love.Is.In.The.Web.2002.1080p.WEB-DL.mkv"
+            )
+        )
+        assertTrue(
+            !Relevance.keeps(
+                queryTerms,
+                "Love.Is.Blind.Habibi.S02E07.1080p.NF.WEB-DL.H.264"
+            )
+        )
+    }
+
+    @Test
+    fun longReleaseNamesStillClean() {
+        val terms = Relevance.terms(
+            "Studio.26.11.27.First.Last.Scene.Title.XXX.1080p.HEVC.x265.PRT"
+        )
+        assertTrue("studio" in terms && "scene" in terms)
+        assertTrue("1080p" !in terms && "hevc" !in terms)
     }
 }

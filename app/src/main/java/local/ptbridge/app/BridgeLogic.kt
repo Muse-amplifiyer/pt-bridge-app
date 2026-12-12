@@ -46,7 +46,21 @@ import java.util.concurrent.TimeUnit
  */
 object BridgeLogic {
 
-    const val VERSION = "1.4.1"
+    const val VERSION = "1.4.2"
+
+    /**
+     * Search release id prefix. Must NOT start with another addon's
+     * declared idPrefix: clients match addons by raw startsWith with
+     * no separator boundary, so the old "ptsearch" prefix collided
+     * with the "pt" prefix other addons declare and they were
+     * queried for meta/streams on search items. Legacy ids are
+     * still accepted on meta/stream for cached items.
+     */
+    const val SEARCH_ID_PREFIX = "nzbsearch"
+    private const val LEGACY_SEARCH_ID_PREFIX = "ptsearch"
+
+    private fun isSearchIdPrefix(prefix: String): Boolean =
+        prefix == SEARCH_ID_PREFIX || prefix == LEGACY_SEARCH_ID_PREFIX
 
     // Indexers ask for a User-Agent that represents the application.
     private const val UA_APP = "pt-bridge-app/1.4.0"
@@ -688,7 +702,7 @@ object BridgeLogic {
         o.put("logo", "http://$host/$token/search/poster/$logoSource.png")
         o.put("resources", JSONArray(listOf("catalog", "meta", "stream")))
         o.put("types", JSONArray(listOf("movie")))
-        o.put("idPrefixes", JSONArray(listOf("ptsearch")))
+        o.put("idPrefixes", JSONArray(listOf(SEARCH_ID_PREFIX)))
         o.put(
             "catalogs",
             searchCatalogs(
@@ -1822,7 +1836,7 @@ object BridgeLogic {
                 payload.put("d", item.pubDate)
                 payload.put("c", item.category)
                 payload.put("img", imageId)
-                val id = "ptsearch:${indexer.id}:rel:" +
+                val id = "$SEARCH_ID_PREFIX:${indexer.id}:rel:" +
                     b64url("j:" + payload.toString())
                 val overviewParts = mutableListOf<String>()
                 if (item.size > 0) overviewParts.add(fmtSize(item.size))
@@ -1933,7 +1947,7 @@ object BridgeLogic {
                         payload.put("res", item.fullres)
                         payload.put("ts", item.ts)
                         payload.put("img", imageId)
-                        val id = "ptsearch:${Easynews.SOURCE_ID}:rel:" +
+                        val id = "$SEARCH_ID_PREFIX:${Easynews.SOURCE_ID}:rel:" +
                             b64url("e:" + payload.toString())
                         val overviewParts = mutableListOf<String>()
                         if (item.sizeBytes > 0) {
@@ -1996,10 +2010,13 @@ object BridgeLogic {
         return JSONObject().put("metas", metas)
     }
 
-    /** "ptsearch:{sourceId}:rel:{base64url(payload)}" -> (sourceId, payload). */
+    /** "nzbsearch:{sourceId}:rel:{base64url(payload)}" (legacy
+     *  "ptsearch:..." accepted) -> (sourceId, payload). */
     private fun parseReleaseId(id: String): Pair<String, String>? {
         val parts = id.split(':')
-        if (parts.size != 4 || parts[0] != "ptsearch" || parts[2] != "rel") {
+        if (parts.size != 4 || !isSearchIdPrefix(parts[0]) ||
+            parts[2] != "rel"
+        ) {
             return null
         }
         val payload = unb64url(parts[3]) ?: return null
@@ -2105,13 +2122,16 @@ object BridgeLogic {
 
     /**
      * Shape check for a release id, before any source lookup:
-     * "ptsearch:{sourceId}:rel:{base64url(payload)}". The video id
+     * "nzbsearch:{sourceId}:rel:{base64url(payload)}" (legacy
+     * "ptsearch:..." accepted). The video id
      * in meta is the meta id itself, so a stream request for either
      * lands here unchanged. Returns the failure reason, or null.
      */
     internal fun searchStreamShapeError(videoId: String): String? {
         val parts = videoId.split(':')
-        if (parts.size != 4 || parts[0] != "ptsearch" || parts[2] != "rel") {
+        if (parts.size != 4 || !isSearchIdPrefix(parts[0]) ||
+            parts[2] != "rel"
+        ) {
             return "bad id shape"
         }
         if (unb64url(parts[3]) == null) return "bad payload encoding"
@@ -2551,6 +2571,7 @@ object BridgeLogic {
                 "relevantImageCount",
                 filtered.kept.count { it.thumbnailUrl.isNotEmpty() }
             )
+            easy.put("hasThumbUrl", outcome.hasThumbUrl)
             easy.put("itemKeys", JSONArray(outcome.itemKeys))
             easy.put("parsedCount", outcome.items.size)
             easy.put("resultsTotal", outcome.resultsTotal)

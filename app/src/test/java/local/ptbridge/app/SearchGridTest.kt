@@ -189,6 +189,25 @@ class SearchGridTest {
     }
 
     @Test
+    fun easynewsThumbnailConstructedFromTopLevelThumbUrl() {
+        val body = """
+            {"downURL":"https://members.easynews.com/dl","dlFarm":"farm",
+             "dlPort":"443","thumbURL":"https://thumbs.example/thumbnails-abc/",
+             "results":1,"returned":1,"hidden":0,
+             "data":[{"0":"abcdef1234","10":"Love is in the web",
+               "11":".mkv","4":"1 GB","14":"10:00","rawSize":1000,
+               "fullres":"1080p","ts":1700000000}]}
+        """.trimIndent()
+        val parsed = Easynews.parseResponse(body)
+        assertTrue(parsed.hasThumbUrl)
+        assertEquals(
+            "https://thumbs.example/thumbnails-abc/abc/" +
+                "pr-abcdef1234.jpg/th-Love%20is%20in%20the%20web.jpg",
+            parsed.items[0].thumbnailUrl
+        )
+    }
+
+    @Test
     fun easynewsWithoutThumbnailFieldStaysEmpty() {
         val body = """
             {"downURL":"https://members.easynews.com/dl","dlFarm":"farm",

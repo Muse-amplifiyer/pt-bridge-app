@@ -24,13 +24,17 @@ import java.util.concurrent.ConcurrentHashMap
  * Download URL: {downURL}/{dlFarm}/{dlPort}/{hash}{ext}/{title}{ext},
  * fetched with the same Basic Auth header.
  *
- * Thumbnails: the reference addon does not surface a verified
- * thumbnail field, so parsing is defensive — any item field whose
- * name hints thumbnail/preview/image/poster and whose value is an
- * http(s) URL is taken as the preview image. Debug reports the
- * first item's field names (names only) so the real shape can be
- * confirmed from a live paste. Thumbnail URLs are only ever fetched
- * server-side through ImageProxy; they never reach the client.
+ * Thumbnails: the response carries a top-level "thumbURL" base;
+ * per the reference addon's createThumbnailUrl the preview for an
+ * item is {thumbURL}{first 3 chars of hash}/pr-{hash}.jpg/
+ * th-{slug}.jpg where hash is field "0" and slug field "10".
+ * (That function is dead code upstream, so auth need is unverified;
+ * the proxy sends Basic Auth server-side, harmless if public.)
+ * When thumbURL is absent, parsing falls back to defensive: any
+ * item field whose name hints thumbnail/preview/image/poster and
+ * whose value is an http(s) URL. Thumbnail URLs are only ever
+ * fetched server-side through ImageProxy; they never reach the
+ * client and are never logged.
  *
  * Credentials are entered by the user in the app and stored only in
  * app-private storage. They are never logged; the download URL itself
@@ -79,7 +83,10 @@ object Easynews {
         val fromCache: Boolean = false,
         // Field names of the first data item (names only, no values),
         // so debug can confirm the live response shape.
-        val itemKeys: List<String> = emptyList()
+        val itemKeys: List<String> = emptyList(),
+        // Whether the response carried the top-level thumbURL base
+        // (boolean only; the value never leaves the phone).
+        val hasThumbUrl: Boolean = false
     )
 
     // normalized query -> (timestamp, items). Download URLs inside carry
@@ -185,7 +192,8 @@ object Easynews {
             returned = parsed.returned,
             hidden = parsed.hidden,
             shapeHint = parsed.shapeHint,
-            itemKeys = parsed.itemKeys
+            itemKeys = parsed.itemKeys,
+            hasThumbUrl = parsed.hasThumbUrl
         )
         cache[cacheKey] = System.currentTimeMillis() to outcome
         return outcome
@@ -198,7 +206,8 @@ object Easynews {
         val returned: Long,
         val hidden: Long,
         val shapeHint: String?,
-        val itemKeys: List<String> = emptyList()
+        val itemKeys: List<String> = emptyList(),
+        val hasThumbUrl: Boolean = false
     )
 
     private val THUMB_KEY_HINTS = listOf(
@@ -231,6 +240,25 @@ object Easynews {
         return ""
     }
 
+    /**
+     * Constructed preview URL from the top-level thumbURL base
+     * (reference createThumbnailUrl): {base}{hash[0..3]}/pr-{hash}.jpg/
+     * th-{slug}.jpg. Empty when base/hash/slug are missing. The slug
+     * segment is percent-encoded; hash is alphanumeric by shape.
+     */
+    internal fun constructedThumbnail(
+        thumbBase: String,
+        hash: String,
+        slug: String
+    ): String {
+        if (thumbBase.isEmpty() || hash.length < 3 || slug.isEmpty()) {
+            return ""
+        }
+        val base = if (thumbBase.endsWith("/")) thumbBase else "$thumbBase/"
+        return base + hash.take(3) + "/pr-" + hash + ".jpg/th-" +
+            NntpConfig.pctEncode(slug) + ".jpg"
+    }
+
     /** Defensive parse: unknown/missing fields degrade, never crash. */
     internal fun parseResponse(body: String): Parsed {
         val root = JSONObject(body)
@@ -238,6 +266,11 @@ object Easynews {
         if (downUrl.startsWith("//")) downUrl = "https:$downUrl"
         if (downUrl.isNotEmpty() && !downUrl.startsWith("http")) {
             downUrl = "https://$downUrl"
+        }
+        var thumbBase = root.optString("thumbURL").trim()
+        if (thumbBase.startsWith("//")) thumbBase = "https:$thumbBase"
+        if (thumbBase.isNotEmpty() && !thumbBase.startsWith("http")) {
+            thumbBase = "https://$thumbBase"
         }
         val dlFarm = root.optString("dlFarm").trim()
         val dlPort = root.opt("dlPort")?.toString()?.trim() ?: ""
@@ -275,7 +308,10 @@ object Easynews {
                         fullres = file.optString("fullres").trim(),
                         ts = file.optLong("ts", 0L),
                         downloadUrl = downloadUrl,
-                        thumbnailUrl = thumbnailOf(file)
+                        thumbnailUrl = constructedThumbnail(
+                            thumbBase, hash,
+                            file.optString("10").trim().ifEmpty { title }
+                        ).ifEmpty { thumbnailOf(file) }
                     )
                 )
             }
@@ -304,7 +340,8 @@ object Easynews {
             returned = root.optLong("returned", -1),
             hidden = root.optLong("hidden", -1),
             shapeHint = hint,
-            itemKeys = firstItemKeys
+            itemKeys = firstItemKeys,
+            hasThumbUrl = thumbBase.isNotEmpty()
         )
     }
 
