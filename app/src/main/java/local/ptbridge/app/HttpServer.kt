@@ -1,6 +1,7 @@
 package local.ptbridge.app
 
 import android.net.Uri
+import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.net.InetSocketAddress
@@ -182,10 +183,31 @@ class HttpServer(
                 (rest[1] == "movie" || rest[1] == "Porn") &&
                 rest[2].endsWith(".json") -> {
                 val id = Uri.decode(rest[2].removeSuffix(".json"))
-                val body = BridgeLogic.handleStream(prefs, rest[1], id, null)
+                val diag = BridgeLogic.Diag(id)
+                val body = BridgeLogic.handleStream(prefs, rest[1], id, diag)
                 val count = body.optJSONArray("streams")?.length() ?: 0
-                LogBuffer.add("stream $id -> $count streams")
+                val reason = if (count == 0 && diag.outcomeReason != null) {
+                    " (${diag.outcomeReason})"
+                } else {
+                    ""
+                }
+                LogBuffer.add(
+                    "stream ${BridgeLogic.shortId(id)} -> $count streams$reason"
+                )
                 respond(socket, 200, "application/json", body.toString(), headOnly)
+            }
+
+            // Last stream request's diagnostics — no need to transcribe
+            // a huge item id into a debug URL by hand.
+            rest == listOf("debug", "last.json") -> {
+                val last = BridgeLogic.lastStreamDiag
+                val body = last?.toJson()?.toString(2)
+                    ?: JSONObject()
+                        .put("version", BridgeLogic.VERSION)
+                        .put("error", "no stream request yet")
+                        .toString(2)
+                LogBuffer.add("debug/last -> ${last?.streamsReturned ?: 0} streams")
+                respond(socket, 200, "application/json", body, headOnly)
             }
 
             rest.size == 3 && rest[0] == "debug" &&
@@ -194,7 +216,9 @@ class HttpServer(
                 val id = Uri.decode(rest[2].removeSuffix(".json"))
                 val diag = BridgeLogic.Diag(id)
                 BridgeLogic.handleStream(prefs, rest[1], id, diag)
-                LogBuffer.add("debug $id -> ${diag.streamsReturned} streams")
+                LogBuffer.add(
+                    "debug ${BridgeLogic.shortId(id)} -> ${diag.streamsReturned} streams"
+                )
                 respond(socket, 200, "application/json", diag.toJson().toString(2), headOnly)
             }
 

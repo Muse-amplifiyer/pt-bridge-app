@@ -201,7 +201,19 @@ scheme  login       hostname     port connections
   for second-source items) shows the full item resolution per indexer,
   including which source it routed to and whether each source URL is
   configured (booleans only — counts and statuses, no secrets, no URLs).
-- **Recent requests** in the app logs every addon request.
+  Item ids can be huge, so you don't have to type one: the app shows a
+  **Last stream debug** summary (routed source, where the title came
+  from, the queries searched, per-indexer counts, and the reason when
+  zero streams came back) with a **Copy last stream debug** button, and
+  `/<token>/debug/last.json` serves the same diagnostics for the most
+  recent item request. Some second-source item ids embed the title
+  directly; the Bridge decodes and searches that without needing a
+  title lookup from the source addon (`titleSource: "embedded"` in
+  debug, versus `"meta"` when it asked the source addon).
+- **Recent requests** in the app logs every addon request. Long item
+  ids are truncated so lines stay readable, zero-stream lines carry
+  the reason (e.g. `-> 0 streams (no indexer hits)`), the log text is
+  selectable, and **Copy log** copies the whole log.
 - No search item for a source means it returned nothing relevant (or
   errored / rate-limited) for that title — check its status line. A 429
   puts that indexer in a 10-minute cooldown; the others keep working.

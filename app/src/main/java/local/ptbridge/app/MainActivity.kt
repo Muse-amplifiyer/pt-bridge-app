@@ -41,6 +41,8 @@ class MainActivity : Activity() {
     private lateinit var bridgeUrlText: TextView
     private lateinit var searchUrlText: TextView
     private lateinit var debugUrlText: TextView
+    private lateinit var lastDebugUrlText: TextView
+    private lateinit var lastStreamText: TextView
     private lateinit var startStopButton: Button
     private lateinit var indexerListLayout: LinearLayout
     private lateinit var providerListLayout: LinearLayout
@@ -65,6 +67,7 @@ class MainActivity : Activity() {
 
     private val handler = Handler(Looper.getMainLooper())
     private var lastLogShown: String = ""
+    private var lastStreamShown: String = ""
 
     private val refresher = object : Runnable {
         override fun run() {
@@ -367,13 +370,49 @@ class MainActivity : Activity() {
             setTextIsSelectable(true)
         }
         add(debugUrlText, 4)
+        label("Last stream debug URL (most recent item request)", 10)
+        lastDebugUrlText = TextView(this).apply {
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setTextIsSelectable(true)
+        }
+        add(lastDebugUrlText, 4)
 
         label("Recent requests", 18)
         logText = TextView(this).apply {
             textSize = 12f
             typeface = Typeface.MONOSPACE
+            setTextIsSelectable(true)
         }
         add(logText, 4)
+        button("Copy log", 8) {
+            val log = LogBuffer.snapshot().joinToString("\n")
+            if (log.isEmpty()) {
+                toast("Log is empty")
+            } else {
+                copyText("PT Bridge log", log, "Log copied")
+            }
+        }
+
+        label("Last stream debug", 18)
+        lastStreamText = TextView(this).apply {
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setTextIsSelectable(true)
+        }
+        add(lastStreamText, 4)
+        button("Copy last stream debug", 8) {
+            val diag = BridgeLogic.lastStreamDiag
+            if (diag == null) {
+                toast("No stream request yet")
+            } else {
+                copyText(
+                    "PT Bridge last stream debug",
+                    diag.toJson().toString(2),
+                    "Last stream debug copied"
+                )
+            }
+        }
 
         note("PT Bridge ${BridgeLogic.VERSION}")
 
@@ -1180,6 +1219,12 @@ class MainActivity : Activity() {
 
     private fun searchManifestUrl(): String? = baseUrl()?.let { "$it/search/manifest.json" }
 
+    private fun copyText(clipLabel: String, text: String, toastText: String) {
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText(clipLabel, text))
+        toast(toastText)
+    }
+
     private fun copyUrl(url: String?, label: String) {
         if (url == null) {
             toast("Connect this phone to Wi-Fi first")
@@ -1254,15 +1299,27 @@ class MainActivity : Activity() {
                 "—"
             }
         )
+        setTextIfChanged(
+            lastDebugUrlText,
+            if (ip != null) {
+                "http://$ip:$port/${prefs.token()}/debug/last.json"
+            } else {
+                "—"
+            }
+        )
 
         val log = LogBuffer.snapshot().joinToString("\n")
         val shown = if (log.isEmpty()) "(no requests yet)" else log
-        if (shown != lastLogShown) {
+        val lastShown = BridgeLogic.lastStreamSummary()
+            ?: "(no stream request yet)"
+        if (shown != lastLogShown || lastShown != lastStreamShown) {
             lastLogShown = shown
+            lastStreamShown = lastShown
             // Preserve scroll: log growth at the bottom must not
             // yank the page while he is reading settings above it.
             val y = if (::mainScroll.isInitialized) mainScroll.scrollY else 0
             logText.text = shown
+            lastStreamText.text = lastShown
             if (::mainScroll.isInitialized) {
                 mainScroll.post { mainScroll.scrollTo(0, y) }
             }

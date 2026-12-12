@@ -44,10 +44,10 @@ import java.util.concurrent.TimeUnit
  */
 object BridgeLogic {
 
-    const val VERSION = "1.3.0"
+    const val VERSION = "1.3.1"
 
     // Indexers ask for a User-Agent that represents the application.
-    private const val UA_APP = "pt-bridge-app/1.3.0"
+    private const val UA_APP = "pt-bridge-app/1.3.1"
     private const val UA_BROWSER =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -197,6 +197,9 @@ object BridgeLogic {
         // enabled, error) — never credentials.
         var nntpProviders: List<JSONObject> = emptyList()
         var metaOk: Boolean = false
+        // Where the title came from: "embedded" (decoded from the
+        // item id itself) or "meta" (source addon meta lookup).
+        var titleSource: String? = null
         var releaseName: String? = null
         var queries: List<String> = emptyList()
         val perIndexer = LinkedHashMap<String, JSONObject>()
@@ -204,6 +207,11 @@ object BridgeLogic {
         var streamsReturned: Int = 0
         var streamsWithFileIdx: Int = 0
         var streamsWithServers: Int = 0
+        // Short plain-language reason when zero streams came back
+        // ("title lookup failed", "no indexer hits", "all filtered",
+        // …), shown in the request log and the app summary.
+        var outcomeReason: String? = null
+        var requestedAtMs: Long = 0L
         val notes = mutableListOf<String>()
 
         fun toJson(): JSONObject {
@@ -218,6 +226,7 @@ object BridgeLogic {
             o.put("hasNntpServer", hasNntp)
             o.put("nntpProviders", JSONArray(nntpProviders))
             o.put("metaOk", metaOk)
+            o.put("titleSource", titleSource ?: JSONObject.NULL)
             releaseName?.let { o.put("releaseName", it) }
             o.put("queries", JSONArray(queries))
             val per = JSONObject()
@@ -227,9 +236,69 @@ object BridgeLogic {
             o.put("streamsReturned", streamsReturned)
             o.put("streamsWithFileIdx", streamsWithFileIdx)
             o.put("streamsWithServers", streamsWithServers)
+            o.put("outcomeReason", outcomeReason ?: JSONObject.NULL)
             o.put("notes", JSONArray(notes))
             return o
         }
+    }
+
+    /**
+     * Diag of the most recent Bridge stream request (real or debug),
+     * kept in memory so the app can show it and /debug/last.json can
+     * serve it — item ids can be huge base64 blobs nobody can
+     * transcribe into a debug URL by hand. No secrets: Diag never
+     * holds keys or configured URLs.
+     */
+    @Volatile
+    var lastStreamDiag: Diag? = null
+        private set
+
+    /**
+     * Readable form of an item id for log lines: short ids pass
+     * through; long ones keep their prefix plus the first 12 payload
+     * chars ("jstrm:eyJoIjoiYjU4…"). The full id stays available in
+     * the last-stream debug.
+     */
+    fun shortId(id: String): String {
+        if (id.length <= 28) return id
+        val sep = id.indexOfFirst { it == ':' || it == '-' }
+        return if (sep in 1..10) {
+            id.substring(0, sep + 1) + id.substring(sep + 1).take(12) + "…"
+        } else {
+            id.take(16) + "…"
+        }
+    }
+
+    /** Plain-text summary of the last stream request, for the app UI. */
+    fun lastStreamSummary(): String? {
+        val d = lastStreamDiag ?: return null
+        val sb = StringBuilder()
+        if (d.requestedAtMs > 0) {
+            sb.append(
+                SimpleDateFormat("HH:mm:ss", Locale.US)
+                    .format(Date(d.requestedAtMs))
+            ).append("  ")
+        }
+        sb.append(shortId(d.id)).append(" -> ")
+            .append(d.streamsReturned).append(" streams")
+        d.outcomeReason?.let { sb.append(" (").append(it).append(")") }
+        d.routedSource?.let { sb.append("\nrouted: ").append(it) }
+        d.titleSource?.let { sb.append("\ntitle source: ").append(it) }
+        d.releaseName?.let { sb.append("\ntitle: ").append(it) }
+        if (d.queries.isNotEmpty()) {
+            sb.append("\nqueries: ").append(d.queries.joinToString(" | "))
+        }
+        for ((name, info) in d.perIndexer) {
+            sb.append("\n").append(name).append(": ")
+                .append(info.optInt("rawFound")).append(" raw, ")
+                .append(info.optInt("streams")).append(" streams")
+            val err = info.optString("error")
+            if (err.isNotEmpty() && err != "null") {
+                sb.append(" (error: ").append(err).append(")")
+            }
+        }
+        for (note in d.notes) sb.append("\n- ").append(note)
+        return sb.toString()
     }
 
     /**
@@ -442,7 +511,63 @@ object BridgeLogic {
         return title
     }
 
+    /**
+     * Some second-source item ids embed the release title directly:
+     * "jstrm:"/"jstrg:" + base64url(JSON) with a "t" title field (and
+     * a "u" file URL as backup). Decoding it here means no meta
+     * lookup is needed for those items at all — one less dependency
+     * on the source addon's configuration. Returns null when the id
+     * carries no usable embedded title; meta lookup covers the rest.
+     */
+    private fun embeddedTitle(id: String): String? {
+        val lower = id.lowercase()
+        val prefix = when {
+            lower.startsWith("jstrm:") -> "jstrm:"
+            lower.startsWith("jstrg:") -> "jstrg:"
+            else -> return null
+        }
+        val payload = id.substring(prefix.length).trim()
+        if (payload.isEmpty()) return null
+        val json = try {
+            val padded = payload +
+                "=".repeat((4 - payload.length % 4) % 4)
+            JSONObject(
+                String(Base64.getUrlDecoder().decode(padded), Charsets.UTF_8)
+            )
+        } catch (e: Exception) {
+            return null
+        }
+        fun usable(s: String): String? {
+            val t = s.trim()
+            return if (t.length in 3..300 && t.any { it.isLetter() }) t else null
+        }
+        usable(json.optString("t"))?.let { return it }
+        // Fallback: filename from the embedded file URL.
+        val url = json.optString("u").trim()
+        if (url.isNotEmpty()) {
+            val fileName = url.substringBefore('?').substringAfterLast('/')
+            val decoded = try {
+                java.net.URLDecoder.decode(fileName, "UTF-8")
+            } catch (e: Exception) {
+                fileName
+            }
+            usable(decoded.removeSuffix(".torrent"))?.let { return it }
+        }
+        return null
+    }
+
     fun handleStream(prefs: Prefs, type: String, id: String, diag: Diag?): JSONObject {
+        // Always diagnose: the last request's Diag feeds the app
+        // summary, /debug/last.json and the log's outcome reason.
+        val diag = diag ?: Diag(id)
+        diag.requestedAtMs = System.currentTimeMillis()
+        fun finish(body: JSONObject, reason: String?): JSONObject {
+            if (body.optJSONArray("streams")?.length() == 0) {
+                diag.outcomeReason = reason
+            }
+            lastStreamDiag = diag
+            return body
+        }
         val empty = JSONObject().put("streams", JSONArray())
         val first = SourceAddon(
             1, "Source addon",
@@ -463,51 +588,58 @@ object BridgeLogic {
             listOf(first, second)
         }
         val candidates = ordered.filter { it.matches(id) }
-        if (candidates.isEmpty()) {
-            diag?.notes?.add("id matches no source addon prefix")
-            return empty
-        }
         val servers = nntpServersList(prefs)
         val indexers = prefs.bridgeIndexers()
-        if (diag != null) {
-            diag.hasNzbFinderKey =
-                prefs.indexers().any { it.id == "nzbfinder" && it.apiKey.trim().isNotEmpty() }
-            diag.enabledIndexers = indexers.size
-            diag.hasSourceBase = first.base.isNotEmpty()
-            diag.hasSecondSourceBase = second.base.isNotEmpty()
-            diag.hasNntp = servers.isNotEmpty()
-            diag.nntpProviders = nntpProvidersDiag(prefs)
-        }
-        if (candidates.all { it.base.isEmpty() }) {
-            diag?.notes?.add(
-                candidates.first().label + " URL not set in the app"
-            )
-            return empty
+        diag.hasNzbFinderKey =
+            prefs.indexers().any { it.id == "nzbfinder" && it.apiKey.trim().isNotEmpty() }
+        diag.enabledIndexers = indexers.size
+        diag.hasSourceBase = first.base.isNotEmpty()
+        diag.hasSecondSourceBase = second.base.isNotEmpty()
+        diag.hasNntp = servers.isNotEmpty()
+        diag.nntpProviders = nntpProvidersDiag(prefs)
+        if (candidates.isEmpty()) {
+            diag.notes.add("id matches no source addon prefix")
+            return finish(empty, "no matching source")
         }
         if (indexers.isEmpty()) {
-            diag?.notes?.add("No PT Bridge-enabled indexer with an API key in the app")
-            return empty
+            diag.notes.add("No PT Bridge-enabled indexer with an API key in the app")
+            return finish(empty, "no indexer enabled")
         }
 
-        // 1. Source meta — its name is the title to search Usenet for
-        //    (a release filename or a scene-style title; cleanTitle
-        //    handles both). Try the routed source first, then the
+        // 1. Title to search Usenet for (a release filename or a
+        //    scene-style title; cleanTitle handles both). An embedded
+        //    title in the id itself wins — no meta lookup needed.
+        //    Otherwise source meta: routed source first, then the
         //    fallback source if the id matches it too.
         var releaseName: String? = null
-        for (source in candidates) {
-            if (source.base.isEmpty()) continue
-            releaseName = fetchSourceTitle(source, id, diag)
-            if (releaseName != null) {
-                diag?.routedSource =
-                    if (source.index == 1) "source" else "second-source"
-                break
+        val embedded = embeddedTitle(id)
+        if (embedded != null) {
+            releaseName = embedded
+            diag.titleSource = "embedded"
+            diag.routedSource =
+                if (candidates.first().index == 1) "source" else "second-source"
+            diag.notes.add("title taken from the item id itself; no meta lookup needed")
+        } else {
+            if (candidates.all { it.base.isEmpty() }) {
+                diag.notes.add(
+                    candidates.first().label + " URL not set in the app"
+                )
+                return finish(empty, "source URL not set")
+            }
+            for (source in candidates) {
+                if (source.base.isEmpty()) continue
+                releaseName = fetchSourceTitle(source, id, diag)
+                if (releaseName != null) {
+                    diag.titleSource = "meta"
+                    diag.routedSource =
+                        if (source.index == 1) "source" else "second-source"
+                    break
+                }
             }
         }
-        if (releaseName == null) return empty
-        if (diag != null) {
-            diag.metaOk = true
-            diag.releaseName = releaseName
-        }
+        if (releaseName == null) return finish(empty, "title lookup failed")
+        diag.metaOk = true
+        diag.releaseName = releaseName
 
         // 2. Clean filename -> query candidates, most specific first.
         //    Each indexer tries them in order, stops at first hits, then a
@@ -711,24 +843,30 @@ object BridgeLogic {
             streams.put(stream)
         }
         if (packedDropped > 0) {
-            diag?.notes?.add(
+            diag.notes.add(
                 "$packedDropped packed/unresolved release(s) hidden because " +
                     "streamable releases were available"
             )
         }
-        if (diag != null) {
-            diag.streamsReturned = streams.length()
-            diag.streamsWithFileIdx = withFileIdx
-            diag.streamsWithServers = withServers
-            if (streams.length() == 0) {
-                diag.notes.add(
-                    "No relevant items survived on any indexer (scene may " +
-                        "not be indexed, or only wrong-title results came " +
-                        "back and were filtered out — see droppedTitles)"
-                )
-            }
+        diag.streamsReturned = streams.length()
+        diag.streamsWithFileIdx = withFileIdx
+        diag.streamsWithServers = withServers
+        if (streams.length() == 0) {
+            diag.notes.add(
+                "No relevant items survived on any indexer (scene may " +
+                    "not be indexed, or only wrong-title results came " +
+                    "back and were filtered out — see droppedTitles)"
+            )
         }
-        return JSONObject().put("streams", streams)
+        val anyIndexerError = runs.any { it?.error != null }
+        return finish(
+            JSONObject().put("streams", streams),
+            when {
+                diag.itemsFound > 0 -> "all filtered"
+                anyIndexerError -> "indexer error"
+                else -> "no indexer hits"
+            }
+        )
     }
 
     /** One Stremio NZB stream object. Never emits fileMustInclude. */
