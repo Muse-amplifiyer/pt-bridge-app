@@ -35,6 +35,18 @@ class BridgeService : Service() {
         // Must enter the foreground promptly after startForegroundService().
         startForegroundWithNotification(prefs.port)
 
+        if (intent?.action == ACTION_RESTART && server != null) {
+            // Settings import may have changed the port/token. Stop
+            // the old listener in this same service instance, then
+            // bind again below; stop+start from the activity races
+            // with onDestroy and can leave the old port bound.
+            server?.stop()
+            server = null
+            running = false
+            runningPort = 0
+            LogBuffer.add("Server restarting with imported settings")
+        }
+
         if (server == null) {
             val httpServer = HttpServer(prefs, prefs.port)
             if (httpServer.start()) {
@@ -52,6 +64,7 @@ class BridgeService : Service() {
             } else {
                 running = false
                 runningPort = 0
+                releaseLocks()
                 LogBuffer.add("Server failed to start (is port ${prefs.port} in use?)")
                 stopSelf()
                 return START_NOT_STICKY
@@ -125,6 +138,7 @@ class BridgeService : Service() {
     }
 
     private fun acquireLocks() {
+        releaseLocks()
         try {
             val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
             wakeLock = powerManager.newWakeLock(
@@ -189,5 +203,19 @@ class BridgeService : Service() {
         fun stop(context: Context) {
             context.stopService(Intent(context, BridgeService::class.java))
         }
+
+        /** Rebind with current settings (used after settings import). */
+        fun restart(context: Context) {
+            val intent = Intent(context, BridgeService::class.java)
+                .setAction(ACTION_RESTART)
+            if (Build.VERSION.SDK_INT >= 26) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+
+        private const val ACTION_RESTART =
+            "local.ptbridge.app.action.RESTART_SERVER"
     }
 }

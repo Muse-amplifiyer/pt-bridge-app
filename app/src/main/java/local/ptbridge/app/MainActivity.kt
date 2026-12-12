@@ -65,6 +65,15 @@ class MainActivity : Activity() {
     private lateinit var easynewsStatusText: TextView
     private lateinit var portField: EditText
     private lateinit var autostartSwitch: Switch
+    private lateinit var exportPassphraseField: EditText
+    private lateinit var transferStatusText: TextView
+    // Settings file contents awaiting a document picker result.
+    // In memory only; cleared on completion/cancel. Never logged.
+    private var pendingExportText: String? = null
+    private var pendingExportEncrypted: Boolean = false
+    private var pendingExportSummary: String = ""
+    private var pendingImportText: String? = null
+    private var loadingSettings: Boolean = false
     private lateinit var logText: TextView
     private var defaultTextColor: Int = 0
 
@@ -93,8 +102,10 @@ class MainActivity : Activity() {
         // Persist Easynews credentials/toggle as soon as the switch
         // is flipped, so "switched on" can never mean "not saved".
         easynewsSwitch.setOnCheckedChangeListener { _, _ ->
-            saveSettings()
-            updateSourceStatusTexts()
+            if (!loadingSettings) {
+                saveSettings()
+                updateSourceStatusTexts()
+            }
         }
     }
 
@@ -372,6 +383,21 @@ class MainActivity : Activity() {
             refreshProviderRows()
             refreshStatus()
         }
+
+        label("Export / import settings", 18)
+        note(
+            "Move the complete setup to another phone. The export " +
+                "file contains all keys and passwords, so keep it " +
+                "private. Set a passphrase to encrypt it, or leave " +
+                "the passphrase blank for a plain file."
+        )
+        exportPassphraseField = field(
+            "Export passphrase (optional)",
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        )
+        button("Export settings", 10) { onExportSettings() }
+        button("Import settings", 8) { onImportSettings() }
+        transferStatusText = note("")
 
         button("Allow unrestricted battery use", 10) { requestBatteryExemption() }
         note(
@@ -1178,6 +1204,8 @@ class MainActivity : Activity() {
     // ------------------------------------------------------------------
 
     private fun loadSettings() {
+        loadingSettings = true
+        try {
         val base = prefs.sourceBase
         sourceField.setText(if (base.isEmpty()) "" else "$base/manifest.json")
         secondSourceField.setText(
@@ -1192,6 +1220,9 @@ class MainActivity : Activity() {
         easynewsSwitch.isChecked = prefs.easynewsEnabled
         portField.setText(prefs.port.toString())
         autostartSwitch.isChecked = prefs.autostart
+        } finally {
+            loadingSettings = false
+        }
     }
 
     private fun saveSettings() {
@@ -1227,6 +1258,313 @@ class MainActivity : Activity() {
         prefs.port = if (port != null && port in 1024..65535) port else Prefs.DEFAULT_PORT
         portField.setText(prefs.port.toString())
         prefs.autostart = autostartSwitch.isChecked
+    }
+
+    // ------------------------------------------------------------------
+    // Settings export / import (Storage Access Framework)
+    // ------------------------------------------------------------------
+
+    private fun onExportSettings() {
+        // Export what is on screen, not only what was last saved.
+        saveSettings()
+        refreshIndexerRows()
+        refreshProviderRows()
+        val snapshot = prefs.snapshotForExport()
+        val passphrase = exportPassphraseField.text.toString()
+        if (passphrase.isEmpty()) {
+            AlertDialog.Builder(this)
+                .setTitle("Export without a passphrase?")
+                .setMessage(
+                    "The file will contain all keys and passwords in " +
+                        "plain text. Keep it private. Set a passphrase " +
+                        "first if you want it encrypted."
+                )
+                .setPositiveButton("Export plain file") { _, _ ->
+                    prepareExport(snapshot, null)
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        } else {
+            val chars = passphrase.toCharArray()
+            exportPassphraseField.setText("")
+            prepareExport(snapshot, chars)
+        }
+    }
+
+    private fun prepareExport(
+        snapshot: SettingsSnapshot,
+        passphrase: CharArray?
+    ) {
+        transferStatusText.text = "Preparing settings file…"
+        Thread {
+            try {
+                val text = SettingsTransfer.exportJson(snapshot, passphrase)
+                handler.post {
+                    pendingExportText = text
+                    pendingExportEncrypted = passphrase != null
+                    pendingExportSummary = snapshot.summary()
+                    val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "application/json"
+                        putExtra(Intent.EXTRA_TITLE, "pt-bridge-settings.json")
+                    }
+                    try {
+                        @Suppress("DEPRECATION")
+                        startActivityForResult(intent, REQUEST_EXPORT_SETTINGS)
+                        transferStatusText.text =
+                            "Choose where to save the settings file."
+                    } catch (e: Exception) {
+                        pendingExportText = null
+                        transferStatusText.text =
+                            "No file app is available for saving."
+                        toast("No file app is available for saving")
+                    }
+                }
+            } catch (e: Exception) {
+                handler.post {
+                    transferStatusText.text =
+                        "Export failed: ${e.message ?: "unknown error"}"
+                    LogBuffer.add("Settings export failed")
+                }
+            } finally {
+                passphrase?.fill('\u0000')
+            }
+        }.start()
+    }
+
+    private fun onImportSettings() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(
+                Intent.EXTRA_MIME_TYPES,
+                arrayOf(
+                    "application/json",
+                    "text/plain",
+                    "application/octet-stream"
+                )
+            )
+        }
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, REQUEST_IMPORT_SETTINGS)
+            transferStatusText.text = "Choose a settings file to import."
+        } catch (e: Exception) {
+            transferStatusText.text = "No file app is available for opening."
+            toast("No file app is available for opening")
+        }
+    }
+
+    @Deprecated("Storage Access Framework result; no AndroidX in this app")
+    override fun onActivityResult(
+        requestCode: Int,
+        resultCode: Int,
+        data: Intent?
+    ) {
+        super.onActivityResult(requestCode, resultCode, data)
+        val uri = data?.data
+        when (requestCode) {
+            REQUEST_EXPORT_SETTINGS -> {
+                val text = pendingExportText
+                val encrypted = pendingExportEncrypted
+                val summary = pendingExportSummary
+                pendingExportText = null
+                pendingExportSummary = ""
+                if (resultCode != RESULT_OK || uri == null || text == null) {
+                    transferStatusText.text = "Export cancelled."
+                    return
+                }
+                Thread {
+                    try {
+                        val out = contentResolver.openOutputStream(uri, "wt")
+                            ?: throw IllegalStateException("could not open file")
+                        out.use {
+                            it.write(text.toByteArray(Charsets.UTF_8))
+                            it.flush()
+                        }
+                        handler.post {
+                            transferStatusText.text =
+                                "Settings exported (${if (encrypted) "encrypted" else "plain"}): $summary."
+                            LogBuffer.add(
+                                "Settings exported " +
+                                    "(${if (encrypted) "encrypted" else "plain"}; $summary)"
+                            )
+                            toast("Settings exported")
+                        }
+                    } catch (e: Exception) {
+                        handler.post {
+                            transferStatusText.text =
+                                "Export failed: ${e.message ?: "could not write file"}"
+                            LogBuffer.add("Settings export failed")
+                        }
+                    }
+                }.start()
+            }
+            REQUEST_IMPORT_SETTINGS -> {
+                if (resultCode != RESULT_OK || uri == null) {
+                    transferStatusText.text = "Import cancelled."
+                    return
+                }
+                transferStatusText.text = "Reading settings file…"
+                Thread {
+                    try {
+                        val input = contentResolver.openInputStream(uri)
+                            ?: throw IllegalStateException("could not open file")
+                        val bytes = input.use { stream ->
+                            val buffer = java.io.ByteArrayOutputStream()
+                            val chunk = ByteArray(8192)
+                            var total = 0
+                            while (true) {
+                                val read = stream.read(chunk)
+                                if (read < 0) break
+                                total += read
+                                if (total > MAX_IMPORT_BYTES) {
+                                    throw SettingsTransferException(
+                                        "That settings file is too large."
+                                    )
+                                }
+                                buffer.write(chunk, 0, read)
+                            }
+                            buffer.toByteArray()
+                        }
+                        handler.post {
+                            pendingImportText =
+                                String(bytes, Charsets.UTF_8)
+                            parsePendingImport(null)
+                        }
+                    } catch (e: Exception) {
+                        handler.post {
+                            transferStatusText.text =
+                                "Import failed: ${e.message ?: "could not read file"}"
+                            LogBuffer.add("Settings import failed")
+                        }
+                    }
+                }.start()
+            }
+        }
+    }
+
+    private fun parsePendingImport(passphrase: CharArray?) {
+        val text = pendingImportText ?: return
+        transferStatusText.text = "Checking settings file…"
+        Thread {
+            try {
+                val parsed = SettingsTransfer.parseImport(text, passphrase)
+                handler.post { confirmImport(parsed) }
+            } catch (e: SettingsPassphraseRequiredException) {
+                handler.post {
+                    promptImportPassphrase(
+                        "This settings file is encrypted. Enter its passphrase."
+                    )
+                }
+            } catch (e: SettingsTransferException) {
+                handler.post {
+                    if (passphrase != null &&
+                        e.message?.startsWith("Wrong passphrase") == true
+                    ) {
+                        promptImportPassphrase(e.message!!)
+                    } else {
+                        pendingImportText = null
+                        transferStatusText.text = "Import failed: ${e.message}"
+                        LogBuffer.add("Settings import failed")
+                    }
+                }
+            } catch (e: Exception) {
+                handler.post {
+                    pendingImportText = null
+                    transferStatusText.text =
+                        "Import failed: ${e.message ?: "unknown error"}"
+                    LogBuffer.add("Settings import failed")
+                }
+            } finally {
+                passphrase?.fill('\u0000')
+            }
+        }.start()
+    }
+
+    private fun promptImportPassphrase(message: String) {
+        val field = EditText(this).apply {
+            hint = "Passphrase"
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_VARIATION_PASSWORD
+            isSingleLine = true
+        }
+        val padding = dp(20)
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(padding, dp(8), padding, 0)
+            addView(field)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Encrypted settings file")
+            .setMessage(message)
+            .setView(container)
+            .setPositiveButton("Continue") { _, _ ->
+                parsePendingImport(field.text.toString().toCharArray())
+            }
+            .setNegativeButton("Cancel") { _, _ ->
+                pendingImportText = null
+                transferStatusText.text = "Import cancelled."
+            }
+            .show()
+    }
+
+    private fun confirmImport(parsed: ParsedSettingsImport) {
+        val summary = parsed.snapshot.summary()
+        AlertDialog.Builder(this)
+            .setTitle("Import these settings?")
+            .setMessage(
+                "File exported ${parsed.exportedAt} " +
+                    "(${if (parsed.encrypted) "encrypted" else "plain"}).\n\n" +
+                    "$summary.\n\n" +
+                    "This replaces the current settings, including " +
+                    "keys, passwords, source URLs and token."
+            )
+            .setPositiveButton("Import and replace") { _, _ ->
+                applyImportedSettings(parsed)
+            }
+            .setNegativeButton("Cancel") { _, _ ->
+                pendingImportText = null
+                transferStatusText.text = "Import cancelled."
+            }
+            .show()
+    }
+
+    private fun applyImportedSettings(parsed: ParsedSettingsImport) {
+        val wasRunning = BridgeService.running
+        val summary = parsed.snapshot.summary()
+        pendingImportText = null
+        if (!prefs.applyImportedSettings(parsed.snapshot)) {
+            transferStatusText.text = "Import failed: settings could not be saved."
+            LogBuffer.add("Settings import failed")
+            return
+        }
+        BridgeLogic.clearSettingsCaches()
+        loadSettings()
+        refreshIndexerRows()
+        refreshProviderRows()
+        refreshStatus()
+        BridgeLogic.refreshDeclaredAsync(prefs) { count ->
+            handler.post {
+                if (count > 0) {
+                    secondSourceStatus.text = "$count part(s) found."
+                }
+            }
+        }
+        if (wasRunning) {
+            BridgeService.restart(this)
+            handler.postDelayed({ refreshStatus() }, 800)
+        }
+        transferStatusText.text =
+            "Settings imported: $summary." +
+                (if (wasRunning) " Server restarted." else "")
+        LogBuffer.add(
+            "Settings imported " +
+                "(${if (parsed.encrypted) "encrypted" else "plain"}; " +
+                "$summary; server " +
+                "${if (wasRunning) "restarted" else "not running"})"
+        )
+        toast("Settings imported")
     }
 
     // ------------------------------------------------------------------
@@ -1386,4 +1724,10 @@ class MainActivity : Activity() {
 
         updateSourceStatusTexts()
     }
+    private companion object {
+        const val REQUEST_EXPORT_SETTINGS = 2001
+        const val REQUEST_IMPORT_SETTINGS = 2002
+        const val MAX_IMPORT_BYTES = 2_000_000
+    }
+
 }

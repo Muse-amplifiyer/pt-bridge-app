@@ -387,6 +387,70 @@ class Prefs(context: Context) {
         return t
     }
 
+    /** Complete settings snapshot for export. Contains secrets. */
+    fun snapshotForExport(): SettingsSnapshot = SettingsSnapshot(
+        indexers = indexers(),
+        nntpProviders = nntpProviders(),
+        easynewsUsername = easynewsUsername,
+        easynewsPassword = easynewsPassword,
+        easynewsEnabled = easynewsEnabled,
+        sourceBase = sourceBase,
+        secondSourceBases = secondSourceBases(),
+        token = token(),
+        port = port,
+        autostart = autostart
+    )
+
+    /**
+     * Replace all transferable settings in one editor commit. The
+     * snapshot has already been fully validated by SettingsTransfer,
+     * so a malformed file never reaches this point or partially
+     * overwrites the current setup.
+     */
+    fun applyImportedSettings(snapshot: SettingsSnapshot): Boolean {
+        val indexerArray = JSONArray()
+        for (indexer in snapshot.indexers) indexerArray.put(indexer.toJson())
+        val providerArray = JSONArray()
+        for (provider in snapshot.nntpProviders) {
+            providerArray.put(provider.toJson())
+        }
+        val secondBases = snapshot.secondSourceBases
+            .map { it.trim().trimEnd('/') }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        val editor = sp.edit()
+            .putString(KEY_INDEXERS, indexerArray.toString())
+            .putString(KEY_NNTP_PROVIDERS, providerArray.toString())
+            .putString(KEY_EASYNEWS_USER, snapshot.easynewsUsername)
+            .putString(KEY_EASYNEWS_PASS, snapshot.easynewsPassword)
+            .putBoolean(KEY_EASYNEWS_ENABLED, snapshot.easynewsEnabled)
+            .putString(KEY_SOURCE_BASE, snapshot.sourceBase)
+            .putString(
+                KEY_SECOND_SOURCE_BASES,
+                JSONArray(secondBases).toString()
+            )
+            .putString(KEY_TOKEN, snapshot.token)
+            .putInt(KEY_PORT, snapshot.port)
+            .putBoolean(KEY_AUTOSTART, snapshot.autostart)
+            // Legacy mirrors for downgrade compatibility.
+            .putString(
+                KEY_NZBFINDER,
+                snapshot.indexers.firstOrNull { it.id == "nzbfinder" }
+                    ?.apiKey ?: ""
+            )
+            .putString(
+                KEY_NNTP,
+                snapshot.nntpProviders.firstOrNull { it.enabled }
+                    ?.serverString ?: ""
+            )
+        if (secondBases.isEmpty()) {
+            editor.remove(KEY_SECOND_SOURCE_BASE)
+        } else {
+            editor.putString(KEY_SECOND_SOURCE_BASE, secondBases.first())
+        }
+        return editor.commit()
+    }
+
     private fun generateToken(): String {
         val bytes = ByteArray(12)
         SecureRandom().nextBytes(bytes)

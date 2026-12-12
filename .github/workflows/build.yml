@@ -29,13 +29,16 @@ jobs:
       - name: Make Gradle executable
         run: chmod +x ./gradlew
 
+      - name: Unit tests (settings import/export round-trip)
+        run: ./gradlew :app:testDebugUnitTest --stacktrace
+
       - name: Build debug APK (signed with the committed keystore)
         run: ./gradlew :app:assembleDebug --stacktrace
 
       - name: Prepare APK
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk dist/pt-bridge-v1.3.2.apk
+          cp app/build/outputs/apk/debug/app-debug.apk dist/pt-bridge-v1.3.3.apk
           ls -la dist
 
       - name: Upload workflow artifact
@@ -51,7 +54,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then TAG="v1.3.2"; fi
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then TAG="v1.3.3"; fi
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" \
               --title "PT Bridge $TAG" \

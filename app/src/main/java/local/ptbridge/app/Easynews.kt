@@ -74,6 +74,11 @@ object Easynews {
     // no credentials; the cache never leaves the phone.
     private val cache = ConcurrentHashMap<String, Pair<Long, Outcome>>()
 
+    /** Drop cached searches after settings import changes credentials. */
+    fun clearCache() {
+        cache.clear()
+    }
+
     fun authHeader(username: String, password: String): String =
         "Basic " + Base64.getEncoder().encodeToString(
             "${username.trim()}:${password.trim()}".toByteArray(Charsets.UTF_8)

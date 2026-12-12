@@ -11,8 +11,8 @@ android {
         applicationId = "local.ptbridge.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 8
-        versionName = "1.3.2"
+        versionCode = 9
+        versionName = "1.3.3"
         // No abiFilters: the app is pure Kotlin with no native libraries,
         // so one universal APK installs on arm64 and 32-bit phones alike.
     }
@@ -48,7 +48,10 @@ android {
     }
 }
 
-// No third-party dependencies: platform APIs only
-// (HttpURLConnection, org.json, java.net.ServerSocket).
+// No third-party runtime dependencies: platform APIs only
+// (HttpURLConnection, org.json, java.net.ServerSocket). JUnit and
+// the reference org.json are test-only, for settings round-trips.
 dependencies {
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }

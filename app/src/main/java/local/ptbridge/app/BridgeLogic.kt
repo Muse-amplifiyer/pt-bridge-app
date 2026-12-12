@@ -44,10 +44,10 @@ import java.util.concurrent.TimeUnit
  */
 object BridgeLogic {
 
-    const val VERSION = "1.3.2"
+    const val VERSION = "1.3.3"
 
     // Indexers ask for a User-Agent that represents the application.
-    private const val UA_APP = "pt-bridge-app/1.3.2"
+    private const val UA_APP = "pt-bridge-app/1.3.3"
     private const val UA_BROWSER =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -306,6 +306,24 @@ object BridgeLogic {
         }
         for (note in d.notes) sb.append("\n- ").append(note)
         return sb.toString()
+    }
+
+    /**
+     * Drop in-memory results tied to the previous settings after an
+     * import. NZB file classifications are immutable and stay cached.
+     */
+    fun clearSettingsCaches() {
+        searchCache.clear()
+        rateLimitedUntil.clear()
+        itemByRef.clear()
+        sourceStatus.clear()
+        metaTitleCache.clear()
+        sourceTiming.clear()
+        lastStreamDiag = null
+        synchronized(declaredLock) {
+            declaredCache = null
+        }
+        Easynews.clearCache()
     }
 
     /**

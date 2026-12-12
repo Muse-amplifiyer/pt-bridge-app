@@ -108,6 +108,26 @@ its IP address never changes; otherwise the manifest URLs break when the IP
 changes. The random token in the URLs keeps other devices on your Wi-Fi
 from using the addons — don't share the URLs.
 
+## Export / import settings
+
+**Export settings** saves the complete setup to a JSON file you choose
+through Android's file picker: every indexer (including API keys and
+per-addon switches/categories), NNTP providers in fallback order
+(including logins), Easynews search credentials, both source addon
+URLs, token, port, and start-on-boot. **Import settings** reads such a
+file, shows a counts-only summary, and replaces the current settings
+only after you confirm. If the server is running it restarts with the
+imported settings, and second-source part discovery runs again. A
+malformed file changes nothing.
+
+**Keep the export file private: it contains all keys and passwords.**
+Set an export passphrase to encrypt it (AES-256-GCM with a
+PBKDF2-HMAC-SHA256 derived key); leave the passphrase blank only for a
+plain file you will store somewhere private. Importing an encrypted
+file asks for its passphrase. Because the token is included, the same
+manifest URLs keep working after moving to another phone (the IP
+address part may differ).
+
 ## Relevance filtering
 
 Indexers partial-match aggressively: search one scene and you get other
