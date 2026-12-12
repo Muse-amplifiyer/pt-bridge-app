@@ -14,7 +14,7 @@ import java.util.concurrent.ConcurrentHashMap
  * (github.com/panteLx/easynews-plus-plus, packages/api):
  *   GET https://members.easynews.com/2.0/search/solr-search/advanced
  *       ?st=adv&sb=1&fex=<video exts>&fty[]=VIDEO&spamf=1&u=1&gx=1
- *       &pno=1&sS=3&s1=dsize&s1d=-&s2=relevance&s2d=-&s3=dtime&s3d=-
+ *       &pno=1&sS=3&s1=relevance&s1d=-&s2=dsize&s2d=-&s3=dtime&s3d=-
  *       &pby=<max>&safeO=0&gps=<query>
  *   Authorization: Basic <base64 user:pass>
  * Response JSON: top-level downURL/dlFarm/dlPort + data[] where each
@@ -38,7 +38,8 @@ object Easynews {
     private const val VIDEO_EXTS =
         "m4v,3gp,mov,divx,xvid,wmv,avi,mpg,mpeg,mp4,mkv,avc,flv,webm"
     private const val MAX_RESULTS = 100
-    private const val CACHE_MS = 60L * 60L * 1000L // 1h
+    private const val CACHE_MS = 60L * 60L * 1000L // 1h for hits
+    private const val EMPTY_CACHE_MS = 2L * 60L * 1000L // transient empties expire fast
     private const val MAX_BODY_BYTES = 8 * 1024 * 1024
 
     data class Item(
@@ -58,26 +59,43 @@ object Easynews {
     data class Outcome(
         val items: List<Item>,
         val status: Int,
-        val error: String?
+        val error: String?,
+        // Redacted diagnostics for debug/status: counts and response
+        // shape only, never credentials or download URLs.
+        val rawDataCount: Int = items.size,
+        val resultsTotal: Long = -1,
+        val returned: Long = -1,
+        val hidden: Long = -1,
+        val shapeHint: String? = null,
+        val fromCache: Boolean = false
     )
 
     // normalized query -> (timestamp, items). Download URLs inside carry
     // no credentials; the cache never leaves the phone.
-    private val cache = ConcurrentHashMap<String, Pair<Long, List<Item>>>()
+    private val cache = ConcurrentHashMap<String, Pair<Long, Outcome>>()
 
     fun authHeader(username: String, password: String): String =
-        "Basic " + Base64.getEncoder()
-            .encodeToString("$username:$password".toByteArray(Charsets.UTF_8))
+        "Basic " + Base64.getEncoder().encodeToString(
+            "${username.trim()}:${password.trim()}".toByteArray(Charsets.UTF_8)
+        )
 
     /**
      * One members search, cached 1h per query. Errors come back as
      * [Outcome.error] with no items; callers omit the Easynews item.
      */
-    fun search(username: String, password: String, query: String): Outcome {
+    fun search(
+        username: String,
+        password: String,
+        query: String,
+        timeoutMs: Int = 6500
+    ): Outcome {
         val cacheKey = query.trim().lowercase().replace(Regex("\\s+"), " ")
         val cached = cache[cacheKey]
-        if (cached != null && System.currentTimeMillis() - cached.first < CACHE_MS) {
-            return Outcome(cached.second, 200, null)
+        if (cached != null) {
+            val ttl = if (cached.second.items.isEmpty()) EMPTY_CACHE_MS else CACHE_MS
+            if (System.currentTimeMillis() - cached.first < ttl) {
+                return cached.second.copy(fromCache = true)
+            }
         }
 
         val params = linkedMapOf(
@@ -90,9 +108,12 @@ object Easynews {
             "gx" to "1",
             "pno" to "1",
             "sS" to "3",
-            "s1" to "dsize",
+            // Easynews++'s addon searches relevance-first (its API
+            // default is size-first); relevance-first keeps the
+            // matching releases inside the first page.
+            "s1" to "relevance",
             "s1d" to "-",
-            "s2" to "relevance",
+            "s2" to "dsize",
             "s2d" to "-",
             "s3" to "dtime",
             "s3d" to "-",
@@ -104,7 +125,7 @@ object Easynews {
             NntpConfig.pctEncode(k) + "=" + NntpConfig.pctEncode(v)
         }
 
-        val res = httpGet(url, authHeader(username, password))
+        val res = httpGet(url, authHeader(username, password), timeoutMs)
         if (res.error != null) {
             return Outcome(emptyList(), 0, "fetch failed: ${res.error}")
         }
@@ -118,63 +139,149 @@ object Easynews {
         if (res.status !in 200..299) {
             return Outcome(emptyList(), res.status, "HTTP ${res.status}")
         }
-        val items = try {
+        val parsed = try {
             parseResponse(res.body)
         } catch (e: Exception) {
-            return Outcome(emptyList(), res.status, "unparseable Easynews response")
-        }
-        cache[cacheKey] = System.currentTimeMillis() to items
-        return Outcome(items, res.status, null)
-    }
-
-    /** Defensive parse: unknown/missing fields degrade, never crash. */
-    private fun parseResponse(body: String): List<Item> {
-        val root = JSONObject(body)
-        val downUrl = root.optString("downURL").trim().trimEnd('/')
-        val dlFarm = root.optString("dlFarm").trim()
-        val dlPort = root.opt("dlPort")?.toString()?.trim() ?: ""
-        val data = root.optJSONArray("data") ?: return emptyList()
-        val items = mutableListOf<Item>()
-        for (i in 0 until data.length()) {
-            val file = data.optJSONObject(i) ?: continue
-            val hash = file.optString("0").trim()
-            val title = file.optString("10").trim()
-            var ext = file.optString("11").trim()
-            if (ext.isEmpty()) ext = file.optString("2").trim()
-            if (hash.isEmpty() || title.isEmpty()) continue
-            if (ext.isNotEmpty() && !ext.startsWith(".")) ext = ".$ext"
-            if (downUrl.isEmpty() || dlFarm.isEmpty() || dlPort.isEmpty()) continue
-            val downloadUrl = downUrl + "/" + dlFarm + "/" + dlPort + "/" +
-                NntpConfig.pctEncode(hash + ext) + "/" +
-                NntpConfig.pctEncode(title + ext)
-            items.add(
-                Item(
-                    hash = hash,
-                    title = title,
-                    ext = ext,
-                    sizeBytes = file.optLong("rawSize", 0L),
-                    sizeText = file.optString("4").trim(),
-                    durationText = file.optString("14").trim(),
-                    fullres = file.optString("fullres").trim(),
-                    ts = file.optLong("ts", 0L),
-                    downloadUrl = downloadUrl
-                )
+            return Outcome(
+                emptyList(), res.status,
+                "unparseable Easynews response",
+                rawDataCount = 0,
+                shapeHint = shapeHint(res.body, res.contentType)
             )
         }
-        return items
+        val outcome = Outcome(
+            items = parsed.items,
+            status = res.status,
+            // A 200 with rows we cannot parse is a failure, not a
+            // genuine empty search — say so in the status line.
+            error = when {
+                parsed.rawDataCount > 0 && parsed.items.isEmpty() ->
+                    "Easynews returned ${parsed.rawDataCount} rows but " +
+                        "none could be parsed — see debug shape hint"
+                parsed.rawDataCount == 0 && parsed.resultsTotal > 0 ->
+                    "Easynews reports ${parsed.resultsTotal} results but " +
+                        "returned no rows — see debug shape hint"
+                else -> null
+            },
+            rawDataCount = parsed.rawDataCount,
+            resultsTotal = parsed.resultsTotal,
+            returned = parsed.returned,
+            hidden = parsed.hidden,
+            shapeHint = parsed.shapeHint
+        )
+        cache[cacheKey] = System.currentTimeMillis() to outcome
+        return outcome
+    }
+
+    private data class Parsed(
+        val items: List<Item>,
+        val rawDataCount: Int,
+        val resultsTotal: Long,
+        val returned: Long,
+        val hidden: Long,
+        val shapeHint: String?
+    )
+
+    /** Defensive parse: unknown/missing fields degrade, never crash. */
+    private fun parseResponse(body: String): Parsed {
+        val root = JSONObject(body)
+        var downUrl = root.optString("downURL").trim().trimEnd('/')
+        if (downUrl.startsWith("//")) downUrl = "https:$downUrl"
+        if (downUrl.isNotEmpty() && !downUrl.startsWith("http")) {
+            downUrl = "https://$downUrl"
+        }
+        val dlFarm = root.optString("dlFarm").trim()
+        val dlPort = root.opt("dlPort")?.toString()?.trim() ?: ""
+        val data = root.optJSONArray("data")
+        val rawCount = data?.length() ?: 0
+        val items = mutableListOf<Item>()
+        if (data != null) {
+            for (i in 0 until data.length()) {
+                val file = data.optJSONObject(i) ?: continue
+                val hash = file.optString("0").trim()
+                var title = file.optString("10").trim()
+                var ext = file.optString("11").trim()
+                if (ext.isEmpty()) ext = file.optString("2").trim()
+                if (title.isEmpty()) {
+                    // Field 1 is the full filename in some responses.
+                    title = file.optString("1").trim()
+                    if (ext.isNotEmpty() && title.endsWith(ext, ignoreCase = true)) {
+                        title = title.dropLast(ext.length)
+                    }
+                }
+                if (hash.isEmpty() || title.isEmpty()) continue
+                if (ext.isNotEmpty() && !ext.startsWith(".")) ext = ".$ext"
+                if (downUrl.isEmpty() || dlFarm.isEmpty() || dlPort.isEmpty()) continue
+                val downloadUrl = downUrl + "/" + dlFarm + "/" + dlPort + "/" +
+                    NntpConfig.pctEncode(hash + ext) + "/" +
+                    NntpConfig.pctEncode(title + ext)
+                items.add(
+                    Item(
+                        hash = hash,
+                        title = title,
+                        ext = ext,
+                        sizeBytes = file.optLong("rawSize", 0L),
+                        sizeText = file.optString("4").trim(),
+                        durationText = file.optString("14").trim(),
+                        fullres = file.optString("fullres").trim(),
+                        ts = file.optLong("ts", 0L),
+                        downloadUrl = downloadUrl
+                    )
+                )
+            }
+        }
+        val hint = if (items.isEmpty()) {
+            val keys = mutableListOf<String>()
+            val it = root.keys()
+            while (it.hasNext() && keys.size < 30) keys.add(it.next())
+            "top-level keys=${keys.sorted()}; dataLength=$rawCount; " +
+                "downURL present=${downUrl.isNotEmpty()}; " +
+                "dlFarm present=${dlFarm.isNotEmpty()}; " +
+                "dlPort present=${dlPort.isNotEmpty()}"
+        } else {
+            null
+        }
+        return Parsed(
+            items = items,
+            rawDataCount = rawCount,
+            resultsTotal = root.optLong("results", -1),
+            returned = root.optLong("returned", -1),
+            hidden = root.optLong("hidden", -1),
+            shapeHint = hint
+        )
+    }
+
+    /** Redacted shape for a non-JSON body (e.g. an HTML login page). */
+    private fun shapeHint(body: String, contentType: String?): String {
+        val first = body.trimStart().firstOrNull()?.toString() ?: "(empty)"
+        return "contentType=${contentType ?: "unknown"}; " +
+            "bodyBytes=${body.toByteArray(Charsets.UTF_8).size}; " +
+            "firstChar=$first"
     }
 
     // ------------------------------------------------------------------
-    // Outbound HTTP (Basic Auth; ~8s budget like the indexers)
+    // Outbound HTTP (Basic Auth; kept inside the catalog deadline)
     // ------------------------------------------------------------------
 
-    private data class HttpResult(val status: Int, val body: String, val error: String?)
+    private data class HttpResult(
+        val status: Int,
+        val body: String,
+        val error: String?,
+        val contentType: String? = null
+    )
 
-    private fun httpGet(url: String, authorization: String): HttpResult {
+    private fun httpGet(
+        url: String,
+        authorization: String,
+        timeoutMs: Int
+    ): HttpResult {
         return try {
             val conn = URL(url).openConnection() as HttpURLConnection
-            conn.connectTimeout = 4000
-            conn.readTimeout = 8000
+            // Catalog searches get ~6.5s total so they can answer
+            // inside the 7s deadline; debug passes 20s (the
+            // Easynews++ reference timeout) and warms the cache.
+            conn.connectTimeout = minOf(3000, timeoutMs / 2)
+            conn.readTimeout = maxOf(1000, timeoutMs - conn.connectTimeout)
             conn.setRequestProperty("User-Agent", "pt-bridge-app/" + BridgeLogic.VERSION)
             conn.setRequestProperty("Accept", "application/json, */*")
             conn.setRequestProperty("Accept-Encoding", "identity")
@@ -183,8 +290,9 @@ object Easynews {
             val stream: InputStream? =
                 if (status in 200..299) conn.inputStream else conn.errorStream
             val body = if (stream != null) stream.use { readCapped(it) } else ""
+            val contentType = conn.contentType
             conn.disconnect()
-            HttpResult(status, body, null)
+            HttpResult(status, body, null, contentType)
         } catch (e: Exception) {
             HttpResult(0, "", e.message ?: e.javaClass.simpleName)
         }

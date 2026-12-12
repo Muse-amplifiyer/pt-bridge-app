@@ -20,6 +20,12 @@ import kotlin.math.ceil
  *    "luluchu" matches "Lulu.Chu…".
  *  - Keep rule: 1 query term must match; 2 terms must both match;
  *    3+ terms need at least ceil(70%) matched.
+ *  - Function words (the, with, my, ...) are ignored so natural
+ *    phrasing does not make an otherwise matching title irrelevant.
+ *  - If a 3+ term query would otherwise return nothing, a limited
+ *    fallback keeps the closest titles matching at least half the
+ *    terms. One- and two-term searches never relax: no results still
+ *    beats wrong results there.
  *  - Survivors sort by match ratio, then original indexer order.
  */
 object Relevance {
@@ -28,7 +34,12 @@ object Relevance {
         "xxx", "1080p", "720p", "480p", "2160p", "4k", "hevc", "x265",
         "x264", "h264", "h265", "mp4", "mkv", "avi", "wmv", "web",
         "webdl", "webrip", "bluray", "bdrip", "hd", "sd", "uhd",
-        "proper", "repack", "internal"
+        "proper", "repack", "internal",
+        // Conservative function words only. Content words that happen
+        // to be common in scene titles (cum, get, got, ...) stay.
+        "the", "a", "an", "and", "or", "of", "to", "in", "on", "at",
+        "by", "for", "with", "my", "me", "her", "his", "she", "he",
+        "it", "is", "your", "you", "i", "im"
     )
 
     private val SPLIT_RE = Regex("[^a-z0-9]+")
@@ -95,7 +106,8 @@ object Relevance {
     data class Filtered<T>(
         val kept: List<T>,
         val dropped: List<T>,
-        val queryTerms: List<String>
+        val queryTerms: List<String>,
+        val fallbackUsed: Boolean = false
     )
 
     /**
@@ -113,7 +125,26 @@ object Relevance {
             val matched = matchedCount(queryTerms, titleOf(item))
             if (matched >= required) kept.add(item to matched) else dropped.add(item)
         }
-        val sorted = kept.sortedByDescending { it.second }.map { it.first }
-        return Filtered(sorted, dropped, queryTerms)
+        if (kept.isNotEmpty() || queryTerms.size < 3) {
+            val sorted = kept.sortedByDescending { it.second }.map { it.first }
+            return Filtered(sorted, dropped, queryTerms)
+        }
+        // Zero-survivor fallback for longer, natural-language queries:
+        // show only the closest half-or-better matches, capped, rather
+        // than an empty source. This does not relax 1-2 term queries.
+        val fallbackRequired = ceil(0.5 * queryTerms.size).toInt()
+        val scored = items.map { it to matchedCount(queryTerms, titleOf(it)) }
+        val fallback = scored
+            .filter { it.second >= fallbackRequired }
+            .sortedByDescending { it.second }
+            .take(20)
+        val fallbackItems = fallback.map { it.first }
+        val fallbackSet = fallbackItems.toHashSet()
+        return Filtered(
+            fallbackItems,
+            items.filter { it !in fallbackSet },
+            queryTerms,
+            fallbackUsed = fallbackItems.isNotEmpty()
+        )
     }
 }

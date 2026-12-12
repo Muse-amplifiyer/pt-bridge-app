@@ -47,8 +47,11 @@ class MainActivity : Activity() {
     // Inline per-indexer editors + status lines, keyed by indexer id.
     // Rebuilt by refreshIndexerRows(); read back by saveSettings().
     private val indexerKeyFields = HashMap<String, EditText>()
-    private val indexerCategoryFields = HashMap<String, EditText>()
-    private val indexerStatusTexts = HashMap<String, TextView>()
+    private val indexerSearchCategoryFields = HashMap<String, EditText>()
+    private val indexerBridgeCategoryFields = HashMap<String, EditText>()
+    private val indexerSearchStatusTexts = HashMap<String, TextView>()
+    private val indexerBridgeStatusTexts = HashMap<String, TextView>()
+    private lateinit var mainScroll: ScrollView
     private lateinit var porntubeField: EditText
     private lateinit var easynewsUserField: EditText
     private lateinit var easynewsPassField: EditText
@@ -80,6 +83,12 @@ class MainActivity : Activity() {
         refreshIndexerRows()
         refreshProviderRows()
         refreshStatus()
+        // Persist Easynews credentials/toggle as soon as the switch
+        // is flipped, so "switched on" can never mean "not saved".
+        easynewsSwitch.setOnCheckedChangeListener { _, _ ->
+            saveSettings()
+            updateSourceStatusTexts()
+        }
     }
 
     override fun onResume() {
@@ -99,9 +108,54 @@ class MainActivity : Activity() {
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     private fun buildUi() {
+        // Fixed header outside the scrollable area: running status and
+        // Start/Stop are always reachable, whatever the scroll state.
+        val outer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(8))
+        }
+        val headerText = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val title = TextView(this).apply {
+            text = "PT Bridge"
+            textSize = 24f
+            setTypeface(null, Typeface.BOLD)
+        }
+        headerText.addView(title)
+        statusText = TextView(this).apply {
+            textSize = 15f
+            setTypeface(null, Typeface.BOLD)
+        }
+        headerText.addView(statusText)
+        defaultTextColor = statusText.currentTextColor
+        header.addView(
+            headerText,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        startStopButton = Button(this).apply {
+            text = "Start server"
+            setOnClickListener { onStartStop() }
+        }
+        header.addView(startStopButton)
+        outer.addView(
+            header,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(16), dp(16), dp(24))
+            setPadding(dp(16), dp(4), dp(16), dp(24))
+            // Periodic status/log updates must never pull focus (and
+            // therefore scroll position) away from a field being edited.
+            descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
         }
 
         fun add(view: android.view.View, topMargin: Int = 0) {
@@ -162,13 +216,6 @@ class MainActivity : Activity() {
             return tv
         }
 
-        val title = TextView(this).apply {
-            text = "PT Bridge"
-            textSize = 26f
-            setTypeface(null, Typeface.BOLD)
-        }
-        add(title)
-
         note(
             "Hosts two addons on this phone for NuVio/VyseTV on your Wi-Fi: " +
                 "PornTube Usenet streams, and Usenet Search (search any title, " +
@@ -177,13 +224,6 @@ class MainActivity : Activity() {
                 "Results are relevance-filtered: wrong-title matches are " +
                 "dropped rather than shown."
         )
-
-        statusText = TextView(this).apply {
-            textSize = 15f
-            setTypeface(null, Typeface.BOLD)
-        }
-        add(statusText, 16)
-        defaultTextColor = statusText.currentTextColor
 
         label("PT Bridge addon (PornTube streams) — paste into NuVio/VyseTV Addons")
         bridgeUrlText = urlText()
@@ -200,16 +240,15 @@ class MainActivity : Activity() {
                 "tap a release to play it."
         )
 
-        startStopButton = button("Start server", 14) { onStartStop() }
-
         label("Indexers", 18)
         note(
-            "Both addons search every enabled indexer. Paste each " +
-                "indexer's API key in its row, switch it on, Save settings. " +
-                "The status line under each one shows its last search " +
-                "outcome. Althub has no adult category — leave Althub " +
-                "off for adult searches (it's for mainstream titles, " +
-                "category blank)."
+            "Each indexer is configured per addon: Search addon " +
+                "(default category blank = all categories) and PT Bridge " +
+                "(default category 6000 = XXX). Paste the API key, set " +
+                "each addon's switch/category, Save settings. Status " +
+                "lines show each addon's last outcome separately. " +
+                "Althub has no adult category, so its PT Bridge searches " +
+                "return zero — leave Althub's PT Bridge switch off."
         )
         indexerListLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -317,15 +356,26 @@ class MainActivity : Activity() {
 
         note("PT Bridge ${BridgeLogic.VERSION}")
 
-        val scroll = ScrollView(this)
-        scroll.addView(
+        mainScroll = ScrollView(this).apply {
+            isFocusable = false
+            isFocusableInTouchMode = false
+        }
+        mainScroll.addView(
             root,
             ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
         )
-        setContentView(scroll)
+        outer.addView(
+            mainScroll,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        )
+        setContentView(outer)
     }
 
     // ------------------------------------------------------------------
@@ -335,22 +385,40 @@ class MainActivity : Activity() {
     /**
      * Every indexer is a visible row on the main screen — presets
      * (NZBFinder, Usenet-Crawler, Althub) always, customs as added.
-     * Each row: name + status line + toggle, then an inline API-key
-     * field, category field, Edit (name/URL), Delete (custom only).
-     * Inline fields are read back by saveSettings().
+     * Each row: name + Edit/Delete, inline API key, then one sub-row
+     * per addon (Search / PT Bridge) with its own toggle, category
+     * field and status line. Inline fields are read back by
+     * saveSettings(); toggles persist immediately.
      */
-    private fun refreshIndexerRows() {
+    /**
+     * Rebuilding rows changes content height; without this the
+     * ScrollView snaps to a new position (the reported scroll bug).
+     * Restore the exact scroll offset after layout.
+     */
+    private fun preserveScroll(block: () -> Unit) {
+        if (!::mainScroll.isInitialized) {
+            block()
+            return
+        }
+        val y = mainScroll.scrollY
+        block()
+        mainScroll.post { mainScroll.scrollTo(0, y) }
+    }
+
+    private fun refreshIndexerRows() = preserveScroll {
         indexerListLayout.removeAllViews()
         indexerKeyFields.clear()
-        indexerCategoryFields.clear()
-        indexerStatusTexts.clear()
+        indexerSearchCategoryFields.clear()
+        indexerBridgeCategoryFields.clear()
+        indexerSearchStatusTexts.clear()
+        indexerBridgeStatusTexts.clear()
         for (indexer in prefs.indexers()) {
             val block = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(0, dp(6), 0, dp(6))
+                setPadding(0, dp(8), 0, dp(8))
             }
 
-            // Line 1: name/host, toggle, edit, delete (custom only).
+            // Line 1: name/host, edit, delete (custom only).
             val topRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -365,24 +433,6 @@ class MainActivity : Activity() {
                 nameText,
                 LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             )
-            val toggle = Switch(this)
-            toggle.isChecked = indexer.enabled
-            toggle.setOnCheckedChangeListener { _, isChecked ->
-                // Persist inline edits too, so toggling never loses a
-                // key that was typed but not yet saved.
-                saveInlineIndexerFields()
-                val list = prefs.indexers().toMutableList()
-                list.firstOrNull { it.id == indexer.id }?.enabled = isChecked
-                prefs.saveIndexers(list)
-                updateSourceStatusTexts()
-                if (isChecked && indexer.apiKey.trim().isEmpty() &&
-                    indexerKeyFields[indexer.id]?.text?.toString()?.trim()
-                        .isNullOrEmpty()
-                ) {
-                    toast("${indexer.name} has no API key yet — paste it in its row")
-                }
-            }
-            topRow.addView(toggle)
             fun smallButton(text: String, onClick: () -> Unit) {
                 val b = Button(this).apply {
                     this.text = text
@@ -399,11 +449,7 @@ class MainActivity : Activity() {
             }
             block.addView(topRow)
 
-            // Line 2: inline API key + category.
-            val editRow = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
+            // Line 2: inline API key (shared by both addons).
             val keyField = EditText(this).apply {
                 hint = "${indexer.name} API key"
                 inputType = InputType.TYPE_CLASS_TEXT or
@@ -413,49 +459,115 @@ class MainActivity : Activity() {
                 textSize = 13f
             }
             indexerKeyFields[indexer.id] = keyField
-            editRow.addView(
+            block.addView(
                 keyField,
-                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
             )
-            val categoryLabel = TextView(this).apply {
-                text = " cat "
-                textSize = 12f
-                alpha = 0.75f
+
+            // Lines 3-4: one sub-row per addon.
+            fun addonRow(
+                label: String,
+                enabled: Boolean,
+                category: String,
+                categoryHint: String,
+                onToggle: (Indexer, Boolean) -> Unit,
+                categoryFields: HashMap<String, EditText>,
+                statusTexts: HashMap<String, TextView>
+            ) {
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                val labelText = TextView(this).apply {
+                    text = label
+                    textSize = 13f
+                }
+                row.addView(
+                    labelText,
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                )
+                val catLabel = TextView(this).apply {
+                    text = "cat "
+                    textSize = 12f
+                    alpha = 0.75f
+                }
+                row.addView(catLabel)
+                val categoryField = EditText(this).apply {
+                    hint = categoryHint
+                    inputType = InputType.TYPE_CLASS_TEXT or
+                        InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                    isSingleLine = true
+                    setText(category)
+                    textSize = 13f
+                }
+                categoryFields[indexer.id] = categoryField
+                row.addView(
+                    categoryField,
+                    LinearLayout.LayoutParams(dp(72), ViewGroup.LayoutParams.WRAP_CONTENT)
+                )
+                val toggle = Switch(this)
+                toggle.isChecked = enabled
+                toggle.setOnCheckedChangeListener { _, isChecked ->
+                    // Persist inline edits too, so toggling never
+                    // loses a key/category typed but not yet saved.
+                    saveInlineIndexerFields()
+                    val list = prefs.indexers().toMutableList()
+                    list.firstOrNull { it.id == indexer.id }?.let {
+                        onToggle(it, isChecked)
+                    }
+                    prefs.saveIndexers(list)
+                    updateSourceStatusTexts()
+                    if (isChecked && indexer.apiKey.trim().isEmpty() &&
+                        indexerKeyFields[indexer.id]?.text?.toString()?.trim()
+                            .isNullOrEmpty()
+                    ) {
+                        toast("${indexer.name} has no API key yet — paste it in its row")
+                    }
+                }
+                row.addView(toggle)
+                block.addView(row)
+
+                val statusText = TextView(this).apply {
+                    textSize = 12f
+                    alpha = 0.8f
+                }
+                statusTexts[indexer.id] = statusText
+                block.addView(statusText)
             }
-            editRow.addView(categoryLabel)
-            val categoryField = EditText(this).apply {
-                hint = if (indexer.id == "althub") "blank" else "6000"
-                inputType = InputType.TYPE_CLASS_TEXT or
-                    InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-                isSingleLine = true
-                setText(indexer.category)
-                textSize = 13f
-            }
-            indexerCategoryFields[indexer.id] = categoryField
-            editRow.addView(
-                categoryField,
-                LinearLayout.LayoutParams(dp(72), ViewGroup.LayoutParams.WRAP_CONTENT)
+
+            addonRow(
+                label = "Search addon",
+                enabled = indexer.searchEnabled,
+                category = indexer.searchCategory,
+                categoryHint = "all",
+                onToggle = { it, checked -> it.searchEnabled = checked },
+                categoryFields = indexerSearchCategoryFields,
+                statusTexts = indexerSearchStatusTexts
             )
-            block.addView(editRow)
+            addonRow(
+                label = "PT Bridge",
+                enabled = indexer.bridgeEnabled,
+                category = indexer.bridgeCategory,
+                categoryHint = "6000",
+                onToggle = { it, checked -> it.bridgeEnabled = checked },
+                categoryFields = indexerBridgeCategoryFields,
+                statusTexts = indexerBridgeStatusTexts
+            )
 
             if (indexer.id == "althub") {
                 val althubNote = TextView(this).apply {
                     text = "Althub has no adult (6000/XXX) category — " +
-                        "leave Althub off for adult searches. Blank " +
-                        "category = mainstream titles only."
+                        "its PT Bridge searches return zero; leave that " +
+                        "switch off. Search with blank category covers " +
+                        "mainstream titles only."
                     textSize = 12f
                     alpha = 0.8f
                 }
                 block.addView(althubNote)
             }
-
-            // Line 3: last search outcome for this indexer.
-            val statusText = TextView(this).apply {
-                textSize = 12f
-                alpha = 0.8f
-            }
-            indexerStatusTexts[indexer.id] = statusText
-            block.addView(statusText)
 
             indexerListLayout.addView(
                 block,
@@ -475,13 +587,20 @@ class MainActivity : Activity() {
         var changed = false
         for (indexer in list) {
             val key = indexerKeyFields[indexer.id]?.text?.toString()?.trim()
-            val category = indexerCategoryFields[indexer.id]?.text?.toString()?.trim()
+            val searchCategory =
+                indexerSearchCategoryFields[indexer.id]?.text?.toString()?.trim()
+            val bridgeCategory =
+                indexerBridgeCategoryFields[indexer.id]?.text?.toString()?.trim()
             if (key != null && key != indexer.apiKey) {
                 indexer.apiKey = key
                 changed = true
             }
-            if (category != null && category != indexer.category) {
-                indexer.category = category
+            if (searchCategory != null && searchCategory != indexer.searchCategory) {
+                indexer.searchCategory = searchCategory
+                changed = true
+            }
+            if (bridgeCategory != null && bridgeCategory != indexer.bridgeCategory) {
+                indexer.bridgeCategory = bridgeCategory
                 changed = true
             }
         }
@@ -493,37 +612,57 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun setTextIfChanged(view: TextView, text: String) {
+        if (view.text.toString() != text) view.text = text
+    }
+
     /**
-     * Refresh the per-source status lines from BridgeLogic's last
-     * outcomes. Called by the 1s refresher; never rebuilds rows, so
-     * inline editing is never disturbed.
+     * Refresh the per-source, per-addon status lines from
+     * BridgeLogic's last outcomes. Called by the 1s refresher; it
+     * only writes text that actually changed and never rebuilds
+     * rows, so scrolling and inline editing are never disturbed.
      */
     private fun updateSourceStatusTexts() {
         val byId = prefs.indexers().associateBy { it.id }
-        for ((id, textView) in indexerStatusTexts) {
-            val indexer = byId[id]
-            val typedKey = indexerKeyFields[id]?.text?.toString()?.trim()
-            textView.text = when {
-                indexer == null -> ""
-                typedKey.isNullOrEmpty() && indexer.apiKey.trim().isEmpty() ->
-                    "Status: not configured — no key"
-                !indexer.enabled -> "Status: switched off"
-                else -> "Status: " + statusLine(id)
+        fun update(
+            texts: HashMap<String, TextView>,
+            addon: String,
+            enabledOf: (Indexer) -> Boolean
+        ) {
+            for ((id, textView) in texts) {
+                val indexer = byId[id]
+                val typedKey = indexerKeyFields[id]?.text?.toString()?.trim()
+                setTextIfChanged(
+                    textView,
+                    when {
+                        indexer == null -> ""
+                        typedKey.isNullOrEmpty() &&
+                            indexer.apiKey.trim().isEmpty() ->
+                            "Status: not configured — no key"
+                        !enabledOf(indexer) -> "Status: switched off"
+                        else -> "Status: " + statusLine(id, addon)
+                    }
+                )
             }
         }
+        update(indexerSearchStatusTexts, "search") { it.searchEnabled }
+        update(indexerBridgeStatusTexts, "bridge") { it.bridgeEnabled }
         if (::easynewsStatusText.isInitialized) {
-            easynewsStatusText.text = when {
-                !prefs.easynewsEnabled -> "Status: switched off"
-                prefs.easynewsUsername.trim().isEmpty() ||
-                    prefs.easynewsPassword.isEmpty() ->
-                    "Status: not configured — enter username and password, then Save"
-                else -> "Status: " + statusLine(Easynews.SOURCE_ID)
-            }
+            setTextIfChanged(
+                easynewsStatusText,
+                when {
+                    !prefs.easynewsEnabled -> "Status: switched off"
+                    prefs.easynewsUsername.trim().isEmpty() ||
+                        prefs.easynewsPassword.isEmpty() ->
+                        "Status: not configured — enter username and password, then Save"
+                    else -> "Status: " + statusLine(Easynews.SOURCE_ID, "search")
+                }
+            )
         }
     }
 
-    private fun statusLine(sourceId: String): String {
-        val status = BridgeLogic.statusOf(sourceId)
+    private fun statusLine(sourceId: String, addon: String): String {
+        val status = BridgeLogic.statusOf(sourceId, addon)
             ?: return "not searched yet"
         val ageMs = System.currentTimeMillis() - status.first
         val age = when {
@@ -578,24 +717,36 @@ class MainActivity : Activity() {
             "Paste the indexer's API key", existing?.apiKey ?: "",
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         )
-        dialogLabel(
-            if (existing?.id == "althub") {
-                "Category (Althub has no adult category — leave empty)"
-            } else {
-                "Category (6000 = XXX, empty = all)"
-            }
-        )
-        val categoryField = dialogField(
-            if (existing?.id == "althub") "blank" else "6000",
-            existing?.category ?: "6000",
+        dialogLabel("Search addon category (empty = all categories)")
+        val searchCategoryField = dialogField(
+            "all",
+            existing?.searchCategory ?: "",
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         )
-        val enabledSwitch = Switch(this).apply {
-            text = "Enabled"
-            isChecked = existing?.enabled ?: true
-            setPadding(0, dp(12), 0, 0)
+        val searchSwitch = Switch(this).apply {
+            text = "Enabled for Search addon"
+            isChecked = existing?.searchEnabled ?: true
+            setPadding(0, dp(8), 0, 0)
         }
-        layout.addView(enabledSwitch)
+        layout.addView(searchSwitch)
+        dialogLabel(
+            if (existing?.id == "althub") {
+                "PT Bridge category (Althub has no 6000/XXX category)"
+            } else {
+                "PT Bridge category (6000 = XXX)"
+            }
+        )
+        val bridgeCategoryField = dialogField(
+            "6000",
+            existing?.bridgeCategory ?: "6000",
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        )
+        val bridgeSwitch = Switch(this).apply {
+            text = "Enabled for PT Bridge"
+            isChecked = existing?.bridgeEnabled ?: true
+            setPadding(0, dp(8), 0, 0)
+        }
+        layout.addView(bridgeSwitch)
 
         val scroll = ScrollView(this)
         scroll.addView(layout)
@@ -616,8 +767,10 @@ class MainActivity : Activity() {
                         this.name = name
                         this.apiUrl = apiUrl
                         this.apiKey = apiKeyField.text.toString().trim()
-                        this.category = categoryField.text.toString().trim()
-                        this.enabled = enabledSwitch.isChecked
+                        this.searchCategory = searchCategoryField.text.toString().trim()
+                        this.searchEnabled = searchSwitch.isChecked
+                        this.bridgeCategory = bridgeCategoryField.text.toString().trim()
+                        this.bridgeEnabled = bridgeSwitch.isChecked
                     }
                 } else {
                     list.add(
@@ -626,8 +779,10 @@ class MainActivity : Activity() {
                             name = name,
                             apiUrl = apiUrl,
                             apiKey = apiKeyField.text.toString().trim(),
-                            category = categoryField.text.toString().trim(),
-                            enabled = enabledSwitch.isChecked
+                            searchEnabled = searchSwitch.isChecked,
+                            searchCategory = searchCategoryField.text.toString().trim(),
+                            bridgeEnabled = bridgeSwitch.isChecked,
+                            bridgeCategory = bridgeCategoryField.text.toString().trim()
                         )
                     )
                 }
@@ -660,7 +815,7 @@ class MainActivity : Activity() {
     // NNTP provider list UI (fallback order: first = primary)
     // ------------------------------------------------------------------
 
-    private fun refreshProviderRows() {
+    private fun refreshProviderRows() = preserveScroll {
         providerListLayout.removeAllViews()
         val providers = prefs.nntpProviders()
         if (providers.isEmpty()) {
@@ -670,7 +825,7 @@ class MainActivity : Activity() {
                 alpha = 0.75f
                 setPadding(0, dp(4), 0, dp(4))
             })
-            return
+            return@preserveScroll
         }
         providers.forEachIndexed { index, provider ->
             val row = LinearLayout(this).apply {
@@ -956,7 +1111,7 @@ class MainActivity : Activity() {
         prefs.porntubeBase = normalizePorntubeBase(porntubeField.text.toString())
 
         prefs.easynewsUsername = easynewsUserField.text.toString().trim()
-        prefs.easynewsPassword = easynewsPassField.text.toString()
+        prefs.easynewsPassword = easynewsPassField.text.toString().trim()
         prefs.easynewsEnabled = easynewsSwitch.isChecked
 
         val port = portField.text.toString().trim().toIntOrNull()
@@ -1045,27 +1200,45 @@ class MainActivity : Activity() {
     private fun refreshStatus() {
         val ip = LanIp.find()
         val port = if (BridgeService.running) BridgeService.runningPort else prefs.port
-        statusText.text = if (BridgeService.running) {
-            "● Running" + if (ip != null) " at $ip:$port" else " on port $port (no Wi-Fi IP found)"
-        } else {
-            "○ Stopped"
-        }
-        startStopButton.text = if (BridgeService.running) "Stop server" else "Start server"
+        // Write only on change: this runs every second, and needless
+        // text writes relayout the page and can snap the scroll
+        // position / disturb a field being edited.
+        setTextIfChanged(
+            statusText,
+            if (BridgeService.running) {
+                "● Running" + if (ip != null) " at $ip:$port" else " on port $port (no Wi-Fi IP found)"
+            } else {
+                "○ Stopped"
+            }
+        )
+        setTextIfChanged(
+            startStopButton,
+            if (BridgeService.running) "Stop server" else "Start server"
+        )
 
         val noWifi = "Connect this phone to Wi-Fi to see the URL (port $port)"
-        bridgeUrlText.text = bridgeManifestUrl() ?: noWifi
-        searchUrlText.text = searchManifestUrl() ?: noWifi
-        debugUrlText.text = if (ip != null) {
-            "http://$ip:$port/${prefs.token()}/search/debug/search?q=HouseHumpers"
-        } else {
-            "—"
-        }
+        setTextIfChanged(bridgeUrlText, bridgeManifestUrl() ?: noWifi)
+        setTextIfChanged(searchUrlText, searchManifestUrl() ?: noWifi)
+        setTextIfChanged(
+            debugUrlText,
+            if (ip != null) {
+                "http://$ip:$port/${prefs.token()}/search/debug/search?q=HouseHumpers"
+            } else {
+                "—"
+            }
+        )
 
         val log = LogBuffer.snapshot().joinToString("\n")
         val shown = if (log.isEmpty()) "(no requests yet)" else log
         if (shown != lastLogShown) {
             lastLogShown = shown
+            // Preserve scroll: log growth at the bottom must not
+            // yank the page while he is reading settings above it.
+            val y = if (::mainScroll.isInitialized) mainScroll.scrollY else 0
             logText.text = shown
+            if (::mainScroll.isInitialized) {
+                mainScroll.post { mainScroll.scrollTo(0, y) }
+            }
         }
 
         updateSourceStatusTexts()

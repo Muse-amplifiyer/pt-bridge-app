@@ -29,17 +29,22 @@ but Althub has no adult category at all; see below.)
    Updates install over the top; your settings and token carry over.
 2. Open **PT Bridge** and set up:
    - **Indexers** — NZBFinder, Usenet-Crawler and Althub are all listed
-     on the main screen. Paste each one's API key in its row, switch on
-     the ones you use, then **Save settings**. The status line under each
-     indexer shows its last search outcome (results count, error, rate
-     limited, not configured), so if an indexer is missing from NuVio
-     results you can see why right in the app. **Althub has no adult
-     category** (its categories are Console/Movies/Audio/PC/TV/Books —
-     no `6000`/XXX), so leave Althub off for adult searches; its preset
-     category is blank for mainstream titles. **Add custom indexer**
-     adds any other Newznab indexer (name, API URL — usually ends `/api`
-     — key, category; `6000` = XXX where the indexer has it). Edit
-     changes name/URL.
+     on the main screen. Paste each one's API key in its row, then set
+     it up **per addon**: the **Search addon** sub-row (switch +
+     category; default category blank = all categories) and the
+     **PT Bridge** sub-row (switch + category; default `6000` = XXX).
+     Then **Save settings**. Each sub-row has its own status line
+     showing that addon's last outcome, so a zero in one addon never
+     masks the other. Updating from an older version keeps your keys
+     and URLs; both switches start from your old single switch, Search
+     category starts blank, PT Bridge category starts at `6000`.
+     **Althub has no adult category** (its categories are
+     Console/Movies/Audio/PC/TV/Books — no `6000`/XXX), so its
+     PT Bridge searches return zero — leave Althub's PT Bridge switch
+     off; Search with blank category covers mainstream titles.
+     **Add custom indexer** adds any other Newznab indexer (name, API
+     URL — usually ends `/api` — key, and the same per-addon
+     switches/categories). Edit changes name/URL and per-addon setup.
    - **PornTube manifest URL** — the same PornTube addon URL you use in
      NuVio/VyseTV. Only the PornTube addon needs it; Usenet Search doesn't.
    - **NNTP providers** — your Usenet provider login(s), in fallback
@@ -89,14 +94,22 @@ term overlap before you see them — no results beats wrong-title results,
 without demanding exact title equality (release names never match exactly):
 
 - Query and release title are split into terms; quality/format words
-  (`1080p`, `HEVC`, `XXX`, …) are ignored, numbers kept.
+  (`1080p`, `HEVC`, `XXX`, …) and function words (`the`, `with`,
+  `my`, …) are ignored, numbers kept.
 - A term matches if it appears in the title, including concatenated
   performer names both ways (`lulu chu` matches `LuluChu…`, `luluchu`
   matches `Lulu.Chu…`).
 - 1-term search: the term must match. 2 terms: both must match.
   3+ terms: at least 70% must match.
-- Survivors are ordered best match first. A source whose results all
-  get filtered out doesn't appear in search at all.
+- One exception, for longer searches only: if a 3+ term search would
+  otherwise return nothing from a source, the closest titles matching
+  at least half the terms are shown instead (best first, max 20; the
+  status line says "closest matches … relaxed filter"). 1–2 term
+  searches never relax.
+- Survivors are ordered best match first; in the release list,
+  titles that explicitly name a video container (`MP4`/`MKV`/`WMV`/
+  `AVI`) come before those that don't, since they're likelier to
+  stream directly. A source with no relevant results doesn't appear.
 
 This applies to search results, Easynews results, and PornTube-item
 streams (against the cleaned scene title). The debug URL shows
@@ -137,9 +150,24 @@ scheme  login       hostname     port connections
 
 ## Troubleshooting
 
-- Each indexer's **status line** in the app shows its last outcome:
-  results count, `error: …`, `rate limited`, or `not configured — no
-  key`. Check there first when a source is missing from NuVio results.
+- Each indexer's **status lines** in the app (one per addon) show its
+  last outcome: results count, `error: …`, `rate limited`,
+  `timed out …`, or `not configured — no key`. Check there first when
+  a source is missing from NuVio results. The Start/Stop button and
+  running status are pinned at the top of the app, always reachable.
+- **Search results empty**: sources answer under a shared ~7-second
+  deadline so one slow source can't blank the whole catalog in NuVio;
+  a source that misses it is omitted that once (its status line says
+  `timed out`). Empty results are only cached 2 minutes, so retrying
+  a search re-asks the indexer.
+- **"Part of this release is damaged" / "packed in a way that
+  doesn't allow streaming"** in NuVio: that release is RAR/ZIP-packed
+  with no direct video file. The app now classifies every NZB:
+  PornTube-item streams hide packed releases when a streamable one
+  exists, and any packed stream that is shown is labelled
+  `📦 packed — may not stream`. In Usenet Search, tapping a packed
+  release still returns it with that label — pick a release whose
+  title names a container (`MP4`/`MKV`/…) instead.
 - The app shows a **debug URL** like
   `http://192.168.1.50:8977/<token>/search/debug/search?q=HouseHumpers`.
   Open it in a browser: per indexer, `capsStatus: 200` plus
@@ -152,7 +180,13 @@ scheme  login       hostname     port connections
   automatically probes once without the category and reports
   `countNoCat` + `titlesNoCat`: results there mean the category may
   not exist on that indexer or has no matches; 0 both ways points at
-  the key / indexer IP limits.
+  the key / indexer IP limits. Debug also reports both per-addon
+  configs (`searchEnabled`/`searchCategory`/`bridgeEnabled`/
+  `bridgeCategory`; the search it runs tests the Search config),
+  per-source `latencyMs`, and `lastCatalogDeadlineCutOff`. For
+  Easynews it reports HTTP status, `rawCount` vs `parsedCount`,
+  `resultsTotal`, and a redacted `shapeHint` when a 200 response
+  parses to zero items.
   `/<token>/debug/movie/pt:prt:1164858.json` shows the full PornTube-item
   resolution per indexer (counts and statuses only, no secrets).
 - **Recent requests** in the app logs every addon request.
@@ -187,8 +221,11 @@ scheme  login       hostname     port connections
   proven good from the spare phone — check NuVio is on the same Wi-Fi
   and retry the stream (a fresh tap re-requests it).
 - Easynews item missing from search: check its status line in the app —
-  login rejected means the username/password; 0 relevant means nothing
-  matched the title closely enough.
+  it now shows the actual failure (login rejected, HTTP error,
+  timeout, unparseable response) instead of silently omitting
+  Easynews. The debug URL gives Easynews a longer 20-second budget
+  and warms the cache, so open it once if catalog searches keep
+  timing Easynews out.
 - If NuVio/VyseTV can't reach the addons: same Wi-Fi? Server running? IP
   changed (DHCP reservation)? Token regenerated (re-paste both URLs)?
 
@@ -197,18 +234,25 @@ scheme  login       hostname     port connections
 - Foreground service + wake/Wi-Fi locks keep the server alive; it restarts
   on boot if left running (toggle in the app).
 - PornTube addon: PornTube meta → cleaned search queries (+ studio
-  fallback) → every enabled indexer searched in parallel → relevance
-  floor against the scene title → rank by title match → download top
-  NZBs, parse out `fileIdx` (largest video file) → Stremio NZB streams,
-  named per indexer, carrying all enabled NNTP providers as fallbacks.
-- Usenet Search addon: search catalog queries every enabled indexer
-  (and Easynews, if enabled) with your typed title; each source with
+  fallback) → every PT Bridge-enabled indexer searched in parallel
+  (its PT Bridge category, default `6000`) → relevance floor against
+  the scene title → rank by title match → download top NZBs and
+  classify them (direct video file → `fileIdx`, samples skipped,
+  obfuscated dominant file recognised; archive-only = packed) →
+  streamable streams preferred, packed hidden or labelled → Stremio
+  NZB streams, named per indexer, carrying all enabled NNTP providers
+  as fallbacks.
+- Usenet Search addon: search catalog queries every Search-enabled
+  indexer (its Search category, default all categories) and Easynews,
+  if enabled, with your typed title; each source with
   relevant results becomes one series item whose episodes are its
   releases; tapping an indexer release fetches that exact NZB (`t=get`),
   resolves `fileIdx`, and returns the stream; tapping an Easynews
   release returns its direct HTTPS download with auth headers.
-- Search results cached 1h per source+query, NZB file resolution cached
-  24h. Poster art for the per-source items is generated in the app.
+- Search results cached 1h per source+category+query (empty results
+  only 2 minutes), NZB classification cached 24h. Search catalog/meta
+  answer under a shared ~7s deadline. Poster art for the per-source
+  items is generated in the app.
 - Indexer keys, provider logins, Easynews credentials and your PornTube
   URL are stored only in the app's private storage on the spare phone.
   Keys are sent only to their own indexer. Nothing is logged with secrets.

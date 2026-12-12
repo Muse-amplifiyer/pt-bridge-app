@@ -15,8 +15,14 @@ data class Indexer(
     var name: String,
     var apiUrl: String,
     var apiKey: String,
+    // Legacy single-addon fields, retained for migration/downgrade.
+    // The per-addon fields below are authoritative from v1.2.1.
     var category: String = "6000",
-    var enabled: Boolean = false
+    var enabled: Boolean = false,
+    var searchEnabled: Boolean = enabled,
+    var searchCategory: String = "",
+    var bridgeEnabled: Boolean = enabled,
+    var bridgeCategory: String = "6000"
 ) {
     /** Built-in presets are always shown; they can be disabled, not deleted. */
     val isPreset: Boolean get() = id in PRESET_IDS
@@ -27,8 +33,14 @@ data class Indexer(
         o.put("name", name)
         o.put("apiUrl", apiUrl)
         o.put("apiKey", apiKey)
-        o.put("category", category)
-        o.put("enabled", enabled)
+        // Keep legacy fields mirroring a usable configuration so a
+        // downgrade does not lose the indexer entirely.
+        o.put("category", bridgeCategory)
+        o.put("enabled", searchEnabled || bridgeEnabled)
+        o.put("searchEnabled", searchEnabled)
+        o.put("searchCategory", searchCategory)
+        o.put("bridgeEnabled", bridgeEnabled)
+        o.put("bridgeCategory", bridgeCategory)
         return o
     }
 
@@ -38,13 +50,29 @@ data class Indexer(
         fun fromJson(o: JSONObject): Indexer? {
             val id = o.optString("id").trim()
             if (id.isEmpty()) return null
+            val legacyEnabled = o.optBoolean("enabled", false)
             return Indexer(
                 id = id,
                 name = o.optString("name", id),
                 apiUrl = o.optString("apiUrl"),
                 apiKey = o.optString("apiKey"),
                 category = o.optString("category", "6000"),
-                enabled = o.optBoolean("enabled", false)
+                enabled = legacyEnabled,
+                // Migration defaults requested for v1.2.1: Search sees
+                // all categories, PT Bridge is adult-only. Each addon
+                // starts with the old single enabled state.
+                searchEnabled = if (o.has("searchEnabled")) {
+                    o.optBoolean("searchEnabled", legacyEnabled)
+                } else legacyEnabled,
+                searchCategory = if (o.has("searchCategory")) {
+                    o.optString("searchCategory", "")
+                } else "",
+                bridgeEnabled = if (o.has("bridgeEnabled")) {
+                    o.optBoolean("bridgeEnabled", legacyEnabled)
+                } else legacyEnabled,
+                bridgeCategory = if (o.has("bridgeCategory")) {
+                    o.optString("bridgeCategory", "6000")
+                } else "6000"
             )
         }
 
@@ -52,12 +80,11 @@ data class Indexer(
         fun presets(): List<Indexer> = listOf(
             Indexer("nzbfinder", "NZBFinder", "https://nzbfinder.ws/api", ""),
             Indexer("crawler", "Usenet-Crawler", "https://www.usenet-crawler.com/api", ""),
-            // Althub's caps list no 6000/XXX category at all, so its
-            // preset category is blank (mainstream use), not 6000.
-            Indexer(
-                "althub", "Althub", "https://api.althub.co.za/api", "",
-                category = ""
-            )
+            // Search defaults to all categories and PT Bridge to
+            // 6000 for every preset. Althub has no 6000 category, so
+            // its bridge searches will explain that in the status line
+            // if enabled; it is not silently special-cased.
+            Indexer("althub", "Althub", "https://api.althub.co.za/api", "")
         )
     }
 }
@@ -281,6 +308,8 @@ class Prefs(context: Context) {
         if (migratedKey.isNotEmpty()) {
             seeded[0].apiKey = migratedKey
             seeded[0].enabled = true
+            seeded[0].searchEnabled = true
+            seeded[0].bridgeEnabled = true
         }
         saveIndexers(seeded)
         return seeded
@@ -292,9 +321,22 @@ class Prefs(context: Context) {
         sp.edit().putString(KEY_INDEXERS, arr.toString()).apply()
     }
 
-    /** Indexers that are switched on and actually usable (key + URL set). */
+    private fun usable(indexer: Indexer): Boolean =
+        indexer.apiKey.trim().isNotEmpty() && indexer.apiUrl.trim().isNotEmpty()
+
+    /** Indexers enabled for the Usenet Search addon. */
+    fun searchIndexers(): List<Indexer> = indexers().filter {
+        it.searchEnabled && usable(it)
+    }
+
+    /** Indexers enabled for the PT Bridge (PornTube) addon. */
+    fun bridgeIndexers(): List<Indexer> = indexers().filter {
+        it.bridgeEnabled && usable(it)
+    }
+
+    /** Indexers enabled for either addon and actually usable. */
     fun enabledIndexers(): List<Indexer> = indexers().filter {
-        it.enabled && it.apiKey.trim().isNotEmpty() && it.apiUrl.trim().isNotEmpty()
+        (it.searchEnabled || it.bridgeEnabled) && usable(it)
     }
 
     /** Random path prefix; every addon endpoint lives under /{token}/... */

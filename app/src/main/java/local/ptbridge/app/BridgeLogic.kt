@@ -43,10 +43,10 @@ import java.util.concurrent.TimeUnit
  */
 object BridgeLogic {
 
-    const val VERSION = "1.2.0"
+    const val VERSION = "1.2.1"
 
     // Indexers ask for a User-Agent that represents the application.
-    private const val UA_APP = "pt-bridge-app/1.2.0"
+    private const val UA_APP = "pt-bridge-app/1.2.1"
     private const val UA_BROWSER =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -55,7 +55,9 @@ object BridgeLogic {
     private const val MAX_STREAMS = 12
     private const val SEARCH_LIMIT = 100
     private const val DEBUG_TITLES_SHOWN = 10
-    private const val SEARCH_CACHE_MS = 60L * 60L * 1000L        // 1h
+    private const val SEARCH_CACHE_MS = 60L * 60L * 1000L        // 1h for hits
+    private const val EMPTY_SEARCH_CACHE_MS = 2L * 60L * 1000L   // empties expire fast
+    private const val SEARCH_DEADLINE_MS = 7000L                 // NuVio-facing catalog/meta budget
     private const val NZB_FILE_CACHE_MS = 24L * 60L * 60L * 1000L // 24h
     private const val RATE_LIMIT_COOLDOWN_MS = 10L * 60L * 1000L // 10m
     private const val MAX_BODY_BYTES = 8 * 1024 * 1024
@@ -63,8 +65,8 @@ object BridgeLogic {
     // "indexerId|category|normalized query" -> (timestamp, items).
     // In-memory only; nzbUrls inside contain keys and never leave the phone.
     private val searchCache = ConcurrentHashMap<String, Pair<Long, List<NzbItem>>>()
-    // nzbUrl -> (timestamp, resolved file). NZBs are immutable.
-    private val nzbFileCache = ConcurrentHashMap<String, Pair<Long, NzbFile>>()
+    // nzbUrl -> (timestamp, classification). NZBs are immutable.
+    private val nzbFileCache = ConcurrentHashMap<String, Pair<Long, NzbResolution>>()
     // indexerId -> epoch ms until which the indexer is skipped (429 seen).
     private val rateLimitedUntil = ConcurrentHashMap<String, Long>()
     // "indexerId|guid" (or enclosure URL) -> item, for stream title/size.
@@ -77,14 +79,21 @@ object BridgeLogic {
     // Shown in the app UI so a source missing from NuVio results is
     // explainable without opening the debug URL. No secrets in text.
     private val sourceStatus = ConcurrentHashMap<String, Pair<Long, String>>()
+    // Last NuVio-facing search timing per source+addon, for debug.
+    private val sourceTiming = ConcurrentHashMap<String, Pair<Long, Boolean>>()
 
-    /** Record a source's last search outcome for the app UI. */
-    private fun recordStatus(sourceId: String, text: String) {
-        sourceStatus[sourceId] = System.currentTimeMillis() to text
+    /** Record a source's last outcome for one addon ("search"/"bridge"). */
+    private fun recordStatus(sourceId: String, text: String, addon: String = "search") {
+        sourceStatus["$sourceId:$addon"] = System.currentTimeMillis() to text
     }
 
-    /** (epoch ms, text) of a source's last outcome, or null if never searched. */
-    fun statusOf(sourceId: String): Pair<Long, String>? = sourceStatus[sourceId]
+    /** (epoch ms, text) of a source+addon's last outcome, or null. */
+    fun statusOf(sourceId: String, addon: String = "search"): Pair<Long, String>? =
+        sourceStatus["$sourceId:$addon"]
+
+    private fun recordTiming(sourceId: String, addon: String, latencyMs: Long, cutOff: Boolean) {
+        sourceTiming["$sourceId:$addon"] = latencyMs to cutOff
+    }
 
     /**
      * Status text for a completed search: error, rate limit, zero, or
@@ -101,7 +110,8 @@ object BridgeLogic {
         error: String?,
         rateLimited: Boolean,
         category: String? = null,
-        countNoCat: Int? = null
+        countNoCat: Int? = null,
+        fallbackUsed: Boolean = false
     ): String = when {
         rateLimited -> "rate limited — cooling down, try again in a few minutes"
         error != null -> "error: $error"
@@ -126,6 +136,8 @@ object BridgeLogic {
             "0 results — check key / indexer IP limits (Althub: 2-IP slots)"
         rawCount == 0 -> "0 results"
         keptCount == null -> "$rawCount results"
+        fallbackUsed && keptCount != null && keptCount > 0 ->
+            "$keptCount closest matches of $rawCount (relaxed filter — no exact-enough titles)"
         keptCount == 0 -> "0 relevant of $rawCount (wrong titles filtered out)"
         keptCount == rawCount -> "$keptCount results"
         else -> "$keptCount relevant of $rawCount"
@@ -148,6 +160,16 @@ object BridgeLogic {
         val name: String,
         val size: Long
     )
+
+    enum class NzbKind { STREAMABLE, PACKED, UNRESOLVED, FETCH_FAILED }
+
+    data class NzbResolution(
+        val file: NzbFile?,
+        val kind: NzbKind
+    ) {
+        val packedLabel: Boolean
+            get() = kind == NzbKind.PACKED || kind == NzbKind.UNRESOLVED
+    }
 
     data class SearchOutcome(
         val items: List<NzbItem>,
@@ -339,7 +361,7 @@ object BridgeLogic {
         }
         val base = prefs.porntubeBase.trim().trimEnd('/')
         val servers = nntpServersList(prefs)
-        val indexers = prefs.enabledIndexers()
+        val indexers = prefs.bridgeIndexers()
         if (diag != null) {
             diag.hasNzbFinderKey =
                 prefs.indexers().any { it.id == "nzbfinder" && it.apiKey.trim().isNotEmpty() }
@@ -353,7 +375,7 @@ object BridgeLogic {
             return empty
         }
         if (indexers.isEmpty()) {
-            diag?.notes?.add("No enabled indexer with an API key in the app")
+            diag?.notes?.add("No PT Bridge-enabled indexer with an API key in the app")
             return empty
         }
 
@@ -420,7 +442,11 @@ object BridgeLogic {
             val indexer: Indexer,
             val scored: List<Scored>,
             val info: JSONObject,
-            val itemsFound: Int
+            val itemsFound: Int,
+            val keptCount: Int,
+            val error: String?,
+            val rateLimited: Boolean,
+            val fallbackUsed: Boolean
         )
 
         val futures = indexers.map { indexer ->
@@ -429,21 +455,47 @@ object BridgeLogic {
                     val info = JSONObject()
                     val perQuery = JSONObject()
                     var error: String? = null
+                    var rateLimited = false
+                    var fallbackUsed = false
                     var foundCount = 0
                     var droppedCount = 0
                     val droppedTitles = mutableListOf<String>()
                     val seen = HashSet<String>()
                     var found: List<NzbItem> = emptyList()
                     for (q in allQueries) {
-                        val outcome = searchIndexer(indexer, q)
+                        val outcome = searchIndexer(
+                            indexer, q,
+                            category = indexer.bridgeCategory,
+                            addon = "bridge"
+                        )
                         if (outcome.error != null && error == null) error = outcome.error
+                        if (outcome.rateLimited) rateLimited = true
                         val rawItems = outcome.items.filter { seen.add(it.nzbUrl) }
                         foundCount += rawItems.size
-                        val keptItems = mutableListOf<NzbItem>()
+                        val required = Relevance.requiredMatches(relevanceTerms.size)
+                        val scoredItems = rawItems.map {
+                            it to Relevance.matchedCount(relevanceTerms, it.title)
+                        }
+                        var keptItems = scoredItems
+                            .filter { it.second >= required }
+                            .map { it.first }
+                        var usedFallback = false
+                        if (keptItems.isEmpty() && relevanceTerms.size >= 3 &&
+                            rawItems.isNotEmpty()
+                        ) {
+                            val fallbackRequired =
+                                kotlin.math.ceil(0.5 * relevanceTerms.size).toInt()
+                            keptItems = scoredItems
+                                .filter { it.second >= fallbackRequired }
+                                .sortedByDescending { it.second }
+                                .take(20)
+                                .map { it.first }
+                            usedFallback = keptItems.isNotEmpty()
+                        }
+                        if (usedFallback) fallbackUsed = true
+                        val keptSet = keptItems.toHashSet()
                         for (item in rawItems) {
-                            if (Relevance.keeps(relevanceTerms, item.title)) {
-                                keptItems.add(item)
-                            } else {
+                            if (item !in keptSet) {
                                 droppedCount++
                                 if (droppedTitles.size < 3) droppedTitles.add(item.title)
                             }
@@ -464,6 +516,8 @@ object BridgeLogic {
                     info.put("droppedByRelevance", droppedCount)
                     info.put("droppedTitles", JSONArray(droppedTitles))
                     info.put("error", error ?: JSONObject.NULL)
+                    info.put("bridgeCategory", indexer.bridgeCategory)
+                    info.put("relevanceFallback", fallbackUsed)
                     val scored = found
                         .map { Scored(indexer, it, scoreItem(it.title)) }
                         .sortedWith(
@@ -472,7 +526,10 @@ object BridgeLogic {
                         )
                         .take(MAX_PER_INDEXER)
                     info.put("streams", scored.size)
-                    return IndexerRun(indexer, scored, info, foundCount)
+                    return IndexerRun(
+                        indexer, scored, info, foundCount, found.size,
+                        error, rateLimited, fallbackUsed
+                    )
                 }
             })
         }
@@ -489,6 +546,16 @@ object BridgeLogic {
         for (run in runs) {
             if (run == null) continue
             diag?.perIndexer?.put(run.indexer.name, run.info)
+            recordStatus(
+                run.indexer.id,
+                outcomeStatus(
+                    run.indexer.id, run.itemsFound, run.keptCount,
+                    run.error, run.rateLimited,
+                    category = run.indexer.bridgeCategory,
+                    fallbackUsed = run.fallbackUsed
+                ),
+                addon = "bridge"
+            )
             if (diag != null) diag.itemsFound += run.itemsFound
             for (s in run.scored) {
                 val key = s.indexer.id + "|" +
@@ -503,34 +570,51 @@ object BridgeLogic {
             )
             .take(MAX_STREAMS)
 
-        // 4. Resolve the video file inside each NZB (fileIdx), in parallel.
+        // 4. Resolve/classify each NZB in parallel. Direct-video
+        //    releases are preferred: packed/unresolved ones are dropped
+        //    when any streamable release exists, because NuVio errors
+        //    on them. If none is streamable, packed ones are returned
+        //    clearly labelled rather than silently failing.
         val resolveFutures = chosen.map { s ->
-            resolvePool.submit(object : Callable<NzbFile?> {
-                override fun call(): NzbFile? = resolveNzbFile(s.item.nzbUrl)
+            resolvePool.submit(object : Callable<NzbResolution> {
+                override fun call(): NzbResolution = resolveNzbFile(s.item.nzbUrl)
             })
         }
         val resolved = resolveFutures.map { f ->
             try {
                 f.get(35, TimeUnit.SECONDS)
             } catch (e: Exception) {
-                null
+                NzbResolution(null, NzbKind.FETCH_FAILED)
             }
         }
-
+        val anyStreamable = resolved.any { it.kind == NzbKind.STREAMABLE }
         val streams = JSONArray()
         var withFileIdx = 0
         var withServers = 0
+        var packedDropped = 0
         chosen.forEachIndexed { i, s ->
+            val resolution = resolved[i]
+            if (anyStreamable && resolution.kind != NzbKind.STREAMABLE) {
+                packedDropped++
+                return@forEachIndexed
+            }
             val stream = streamJson(
                 name = s.indexer.name,
                 item = s.item,
                 nzbUrl = s.item.nzbUrl,
-                file = resolved[i],
-                servers = servers
+                file = resolution.file,
+                servers = servers,
+                packedLabel = resolution.packedLabel
             )
-            if (resolved[i] != null) withFileIdx++
+            if (resolution.file != null) withFileIdx++
             if (servers.isNotEmpty()) withServers++
             streams.put(stream)
+        }
+        if (packedDropped > 0) {
+            diag?.notes?.add(
+                "$packedDropped packed/unresolved release(s) hidden because " +
+                    "streamable releases were available"
+            )
         }
         if (diag != null) {
             diag.streamsReturned = streams.length()
@@ -554,7 +638,8 @@ object BridgeLogic {
         nzbUrl: String,
         file: NzbFile?,
         servers: List<String>,
-        fallbackTitle: String = ""
+        fallbackTitle: String = "",
+        packedLabel: Boolean = false
     ): JSONObject {
         val title = item?.title?.ifEmpty { fallbackTitle } ?: fallbackTitle
         val res = resolutionOf(title)
@@ -566,8 +651,13 @@ object BridgeLogic {
         } else {
             ""
         }
-        stream.put("title", title + sizeLine + dateLine)
-        stream.put("description", title + sizeLine)
+        val packedLine = if (packedLabel) {
+            "📦 packed — may not stream\n"
+        } else {
+            ""
+        }
+        stream.put("title", packedLine + title + sizeLine + dateLine)
+        stream.put("description", packedLine + title + sizeLine)
         stream.put("nzbUrl", nzbUrl)
         if (file != null) {
             stream.put("fileIdx", file.index)
@@ -600,17 +690,25 @@ object BridgeLogic {
         val metas = JSONArray()
         val q = query.trim()
         if (q.isEmpty()) return JSONObject().put("metas", metas)
-        val indexers = prefs.enabledIndexers()
+        val indexers = prefs.searchIndexers()
         val easynewsReady = prefs.easynewsSearchReady()
         if (indexers.isEmpty() && !easynewsReady) {
             return JSONObject().put("metas", metas)
         }
 
-        // Indexers and Easynews searched in parallel; rows are emitted
-        // in a stable order (indexer list order, Easynews last).
+        // All sources run in parallel under ONE overall deadline.
+        // NuVio TV appears to give up sooner than the old per-source
+        // 15s waits, so a single slow source (Easynews especially)
+        // could blank the whole catalog. Sources that miss the
+        // deadline are omitted this time; the rest still answer.
+        val startedNs = System.nanoTime()
         val indexerFutures = indexers.map { indexer ->
             ioPool.submit(object : Callable<SearchOutcome> {
-                override fun call(): SearchOutcome = searchIndexer(indexer, q)
+                override fun call(): SearchOutcome = searchIndexer(
+                    indexer, q,
+                    category = indexer.searchCategory,
+                    addon = "search"
+                )
             })
         }
         val easynewsFuture = if (easynewsReady) {
@@ -622,26 +720,73 @@ object BridgeLogic {
         } else {
             null
         }
+        val allFutures: List<java.util.concurrent.Future<*>> =
+            indexerFutures + listOfNotNull(easynewsFuture)
+        val deadlineNs = startedNs + SEARCH_DEADLINE_MS * 1_000_000L
+        val completedMs = HashMap<java.util.concurrent.Future<*>, Long>()
+        fun noteCompleted() {
+            val nowMs = (System.nanoTime() - startedNs) / 1_000_000L
+            for (future in allFutures) {
+                if (future.isDone && future !in completedMs) {
+                    completedMs[future] = nowMs
+                }
+            }
+        }
+        noteCompleted()
+        while (System.nanoTime() < deadlineNs && allFutures.any { !it.isDone }) {
+            try {
+                Thread.sleep(20)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                break
+            }
+            noteCompleted()
+        }
+        noteCompleted()
+        val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000L
 
         indexers.forEachIndexed { i, indexer ->
-            val outcome = try {
-                indexerFutures[i].get(15, TimeUnit.SECONDS)
-            } catch (e: Exception) {
+            val future = indexerFutures[i]
+            val cutOff = !future.isDone
+            if (cutOff) future.cancel(true)
+            recordTiming(indexer.id, "search", completedMs[future] ?: elapsedMs, cutOff)
+            val outcome = if (cutOff) {
                 null
-            }
-            val kept = if (outcome == null) {
-                emptyList()
             } else {
-                Relevance.filter(q, outcome.items) { it.title }.kept
+                try {
+                    future.get()
+                } catch (e: Exception) {
+                    null
+                }
             }
+            if (cutOff) {
+                recordStatus(
+                    indexer.id,
+                    "timed out after ${SEARCH_DEADLINE_MS / 1000}s — omitted this time",
+                    addon = "search"
+                )
+                LogBuffer.add(
+                    "search catalog ${indexer.name}: cut off by " +
+                        "${SEARCH_DEADLINE_MS / 1000}s deadline"
+                )
+                return@forEachIndexed
+            }
+            val filtered = if (outcome == null) {
+                null
+            } else {
+                Relevance.filter(q, outcome.items) { it.title }
+            }
+            val kept = filtered?.kept ?: emptyList()
             if (outcome != null) {
                 recordStatus(
                     indexer.id,
                     outcomeStatus(
                         indexer.id, outcome.items.size, kept.size,
                         outcome.error, outcome.rateLimited,
-                        category = indexer.category
-                    )
+                        category = indexer.searchCategory,
+                        fallbackUsed = filtered?.fallbackUsed == true
+                    ),
+                    addon = "search"
                 )
             }
             if (kept.isEmpty()) {
@@ -665,42 +810,67 @@ object BridgeLogic {
         }
 
         if (easynewsFuture != null) {
-            val outcome = try {
-                easynewsFuture.get(15, TimeUnit.SECONDS)
-            } catch (e: Exception) {
+            val cutOff = !easynewsFuture.isDone
+            if (cutOff) easynewsFuture.cancel(true)
+            recordTiming(
+                Easynews.SOURCE_ID, "search",
+                completedMs[easynewsFuture] ?: elapsedMs, cutOff
+            )
+            val outcome = if (cutOff) {
                 null
-            }
-            val kept = if (outcome == null) {
-                emptyList()
             } else {
-                Relevance.filter(q, outcome.items) { it.filename }.kept
+                try {
+                    easynewsFuture.get()
+                } catch (e: Exception) {
+                    null
+                }
             }
-            if (outcome != null) {
+            if (cutOff) {
                 recordStatus(
                     Easynews.SOURCE_ID,
-                    outcomeStatus(
-                        Easynews.SOURCE_ID, outcome.items.size, kept.size,
-                        outcome.error, rateLimited = false
-                    )
+                    "timed out after ${SEARCH_DEADLINE_MS / 1000}s — omitted this time",
+                    addon = "search"
                 )
-            }
-            if (kept.isEmpty()) {
                 LogBuffer.add(
-                    "search catalog Easynews: " +
-                        (outcome?.error
-                            ?: "${outcome?.items?.size ?: 0} raw, 0 relevant")
+                    "search catalog Easynews: cut off by " +
+                        "${SEARCH_DEADLINE_MS / 1000}s deadline"
                 )
             } else {
-                metas.put(
-                    searchSourceMeta(
-                        sourceId = Easynews.SOURCE_ID,
-                        sourceName = Easynews.SOURCE_NAME,
-                        query = q,
-                        count = kept.size,
-                        host = host,
-                        token = token
+                val filtered = if (outcome == null) {
+                    null
+                } else {
+                    Relevance.filter(q, outcome.items) { it.filename }
+                }
+                val kept = filtered?.kept ?: emptyList()
+                if (outcome != null) {
+                    recordStatus(
+                        Easynews.SOURCE_ID,
+                        outcomeStatus(
+                            Easynews.SOURCE_ID, outcome.rawDataCount, kept.size,
+                            outcome.error, rateLimited = false,
+                            fallbackUsed = filtered?.fallbackUsed == true
+                        ),
+                        addon = "search"
                     )
-                )
+                }
+                if (kept.isEmpty()) {
+                    LogBuffer.add(
+                        "search catalog Easynews: " +
+                            (outcome?.error
+                                ?: "${outcome?.rawDataCount ?: 0} raw, 0 relevant")
+                    )
+                } else {
+                    metas.put(
+                        searchSourceMeta(
+                            sourceId = Easynews.SOURCE_ID,
+                            sourceName = Easynews.SOURCE_NAME,
+                            query = q,
+                            count = kept.size,
+                            host = host,
+                            token = token
+                        )
+                    )
+                }
             }
         }
         return JSONObject().put("metas", metas)
@@ -729,6 +899,55 @@ object BridgeLogic {
         )
         return meta
     }
+
+    /**
+     * Run one source search under the NuVio-facing deadline. Returns
+     * (outcome, cutOff); timing is recorded for debug either way.
+     */
+    private fun <T> awaitSearch(
+        sourceId: String,
+        block: () -> T
+    ): Pair<T?, Boolean> {
+        val startedNs = System.nanoTime()
+        val future = ioPool.submit(object : Callable<T> {
+            override fun call(): T = block()
+        })
+        return try {
+            val value = future.get(SEARCH_DEADLINE_MS, TimeUnit.MILLISECONDS)
+            recordTiming(
+                sourceId, "search",
+                (System.nanoTime() - startedNs) / 1_000_000L, false
+            )
+            value to false
+        } catch (e: java.util.concurrent.TimeoutException) {
+            future.cancel(true)
+            recordTiming(sourceId, "search", SEARCH_DEADLINE_MS, true)
+            LogBuffer.add(
+                "search meta $sourceId: cut off by " +
+                    "${SEARCH_DEADLINE_MS / 1000}s deadline"
+            )
+            null to true
+        } catch (e: Exception) {
+            recordTiming(
+                sourceId, "search",
+                (System.nanoTime() - startedNs) / 1_000_000L, false
+            )
+            null to false
+        }
+    }
+
+    private val CONTAINER_TITLE_RE = Regex(
+        "(\\.(mp4|mkv|wmv|avi)\\b|\\b(mp4|mkv|wmv|avi)\\b)",
+        RegexOption.IGNORE_CASE
+    )
+
+    /**
+     * Within relevance order, releases that explicitly name a video
+     * container come first — they are likelier to stream directly
+     * than packed releases. Stable; no NZBs are pre-downloaded.
+     */
+    private fun <T> containerFirst(items: List<T>, titleOf: (T) -> String): List<T> =
+        items.sortedBy { if (CONTAINER_TITLE_RE.containsMatchIn(titleOf(it))) 0 else 1 }
 
     fun handleSearchMeta(
         prefs: Prefs,
@@ -762,16 +981,29 @@ object BridgeLogic {
         val videos = JSONArray()
         when {
             isEasynews && prefs.easynewsSearchReady() && query.isNotEmpty() -> {
-                val outcome = Easynews.search(
-                    prefs.easynewsUsername.trim(), prefs.easynewsPassword, query
+                val (found, cutOff) = awaitSearch(Easynews.SOURCE_ID) {
+                    Easynews.search(
+                        prefs.easynewsUsername.trim(), prefs.easynewsPassword, query
+                    )
+                }
+                val outcome = found ?: Easynews.Outcome(
+                    emptyList(), 0,
+                    if (cutOff) "timed out — try again" else "search failed"
                 )
-                val kept = Relevance.filter(query, outcome.items) { it.filename }.kept
+                val filtered = Relevance.filter(query, outcome.items) { it.filename }
+                val kept = containerFirst(filtered.kept) { it.filename }
                 recordStatus(
                     Easynews.SOURCE_ID,
-                    outcomeStatus(
-                        Easynews.SOURCE_ID, outcome.items.size, kept.size,
-                        outcome.error, rateLimited = false
-                    )
+                    if (cutOff) {
+                        "timed out after ${SEARCH_DEADLINE_MS / 1000}s — omitted this time"
+                    } else {
+                        outcomeStatus(
+                            Easynews.SOURCE_ID, outcome.rawDataCount, kept.size,
+                            outcome.error, rateLimited = false,
+                            fallbackUsed = filtered.fallbackUsed
+                        )
+                    },
+                    addon = "search"
                 )
                 meta.put(
                     "description",
@@ -814,15 +1046,33 @@ object BridgeLogic {
             }
 
             indexer != null && indexer.apiKey.trim().isNotEmpty() && query.isNotEmpty() -> {
-                val outcome = searchIndexer(indexer, query)
-                val kept = Relevance.filter(query, outcome.items) { it.title }.kept
+                val (found, cutOff) = awaitSearch(indexer.id) {
+                    searchIndexer(
+                        indexer, query,
+                        category = indexer.searchCategory,
+                        addon = "search"
+                    )
+                }
+                val outcome = found ?: SearchOutcome(
+                    emptyList(), 0,
+                    if (cutOff) "timed out — try again" else "search failed",
+                    false
+                )
+                val filtered = Relevance.filter(query, outcome.items) { it.title }
+                val kept = containerFirst(filtered.kept) { it.title }
                 recordStatus(
                     indexer.id,
-                    outcomeStatus(
-                        indexer.id, outcome.items.size, kept.size,
-                        outcome.error, outcome.rateLimited,
-                        category = indexer.category
-                    )
+                    if (cutOff) {
+                        "timed out after ${SEARCH_DEADLINE_MS / 1000}s — omitted this time"
+                    } else {
+                        outcomeStatus(
+                            indexer.id, outcome.items.size, kept.size,
+                            outcome.error, outcome.rateLimited,
+                            category = indexer.searchCategory,
+                            fallbackUsed = filtered.fallbackUsed
+                        )
+                    },
+                    addon = "search"
                 )
                 meta.put(
                     "description",
@@ -936,14 +1186,17 @@ object BridgeLogic {
         }
 
         val item = itemByRef[refKey]
-        val file = resolveNzbFile(nzbUrl)
+        val resolution = resolveNzbFile(nzbUrl)
+        // He tapped this exact release: return it even when packed,
+        // but label it. A transient NZB fetch failure stays unlabelled.
         val stream = streamJson(
             name = indexer.name,
             item = item,
             nzbUrl = nzbUrl,
-            file = file,
+            file = resolution.file,
             servers = nntpServersList(prefs),
-            fallbackTitle = fallbackTitle
+            fallbackTitle = fallbackTitle,
+            packedLabel = resolution.packedLabel
         )
         return JSONObject().put("streams", JSONArray(listOf(stream)))
     }
@@ -971,26 +1224,37 @@ object BridgeLogic {
     // ------------------------------------------------------------------
 
     /**
-     * One Newznab search against one indexer, cached 1h. A 429 puts the
+     * One Newznab search against one indexer. Hits cache 1h; empty
+     * results only 2 minutes, so one transient empty cannot stick to
+     * a query. A 429 puts the
      * indexer in a 10-minute cooldown instead of hammering it. apikey=
      * per the indexers' own docs (api_token was a wrong turn).
      */
     fun searchIndexer(
         indexer: Indexer,
         query: String,
+        category: String,
+        addon: String = "search",
         updateStatus: Boolean = true
     ): SearchOutcome {
-        val category = indexer.category.trim()
+        val category = category.trim()
         // Debug's no-category probe passes updateStatus=false so it
         // doesn't overwrite the real (categorized) outcome; debug then
         // records one combined status.
         fun recordOutcome(text: String) {
-            if (updateStatus) recordStatus(indexer.id, text)
+            if (updateStatus) recordStatus(indexer.id, text, addon = addon)
         }
         val cacheKey = indexer.id + "|" + category + "|" + normalizeQuery(query)
         val cached = searchCache[cacheKey]
-        if (cached != null && System.currentTimeMillis() - cached.first < SEARCH_CACHE_MS) {
-            return SearchOutcome(cached.second, 200, null, false)
+        if (cached != null) {
+            val ttl = if (cached.second.isEmpty()) {
+                EMPTY_SEARCH_CACHE_MS
+            } else {
+                SEARCH_CACHE_MS
+            }
+            if (System.currentTimeMillis() - cached.first < ttl) {
+                return SearchOutcome(cached.second, 200, null, false)
+            }
         }
         val cooldownUntil = rateLimitedUntil[indexer.id] ?: 0L
         if (System.currentTimeMillis() < cooldownUntil) {
@@ -1006,7 +1270,7 @@ object BridgeLogic {
             "&limit=" + SEARCH_LIMIT
         val res = httpGet(
             url, UA_APP, "application/xml, text/xml, */*",
-            connectMs = 4000, readMs = 8000
+            connectMs = 3000, readMs = 6000
         )
         if (res.error != null) {
             recordOutcome(
@@ -1076,17 +1340,26 @@ object BridgeLogic {
                 "searchLimit); relevantCount/count is what survived " +
                 "relevance filtering. titles lists only the first " +
                 "$DEBUG_TITLES_SHOWN relevant titles — titlesShown says " +
-                "how many are listed, it is not the total."
+                "how many are listed, it is not the total. latencyMs " +
+                "is this debug search; lastCatalogLatencyMs/" +
+                "lastCatalogDeadlineCutOff describe the last NuVio " +
+                "search-catalog/meta request for that source."
         )
+        out.put("searchDeadlineMs", SEARCH_DEADLINE_MS)
         // NNTP providers, shape only — never credentials.
         out.put("nntpProviders", JSONArray(nntpProvidersDiag(prefs)))
         val indexersJson = JSONObject()
         val configured = prefs.indexers().filter { it.apiUrl.trim().isNotEmpty() }
         for (indexer in configured) {
             val info = JSONObject()
-            info.put("enabled", indexer.enabled)
+            info.put("enabled", indexer.searchEnabled || indexer.bridgeEnabled)
             info.put("hasKey", indexer.apiKey.trim().isNotEmpty())
-            info.put("category", indexer.category.trim())
+            info.put("searchEnabled", indexer.searchEnabled)
+            info.put("searchCategory", indexer.searchCategory.trim())
+            info.put("bridgeEnabled", indexer.bridgeEnabled)
+            info.put("bridgeCategory", indexer.bridgeCategory.trim())
+            // The search below tests the Search-addon configuration.
+            info.put("category", indexer.searchCategory.trim())
             val apiBase = indexer.apiUrl.trim().trimEnd('/')
             val caps = httpGet(
                 apiBase + "?t=caps", UA_APP, "application/xml, text/xml, */*",
@@ -1097,19 +1370,28 @@ object BridgeLogic {
                 if (caps.error != null) "fetch failed: ${caps.error}" else caps.status
             )
             if (indexer.apiKey.trim().isNotEmpty()) {
-                val outcome = searchIndexer(indexer, q)
+                val searchStartedNs = System.nanoTime()
+                val outcome = searchIndexer(
+                    indexer, q,
+                    category = indexer.searchCategory,
+                    addon = "search"
+                )
+                val latencyMs =
+                    (System.nanoTime() - searchStartedNs) / 1_000_000L
                 val filtered = Relevance.filter(q, outcome.items) { it.title }
                 // Zero with a category set: probe once without the
                 // category. Results there separate "category doesn't
                 // exist / no matches in it" (e.g. Althub has no
                 // 6000/XXX) from key/IP-limit problems, in one paste.
-                val category = indexer.category.trim()
+                val category = indexer.searchCategory.trim()
                 val probe = if (
                     outcome.items.isEmpty() && outcome.error == null &&
                     !outcome.rateLimited && category.isNotEmpty()
                 ) {
                     searchIndexer(
-                        indexer.copy(category = ""), q,
+                        indexer, q,
+                        category = "",
+                        addon = "search",
                         updateStatus = false
                     )
                 } else {
@@ -1125,11 +1407,25 @@ object BridgeLogic {
                         // errored/rate-limited probe proves nothing.
                         countNoCat = probe
                             ?.takeIf { it.error == null && !it.rateLimited }
-                            ?.items?.size
-                    )
+                            ?.items?.size,
+                        fallbackUsed = filtered.fallbackUsed
+                    ),
+                    addon = "search"
                 )
                 info.put("searchStatus", outcome.status)
                 info.put("error", outcome.error ?: JSONObject.NULL)
+                info.put("latencyMs", latencyMs)
+                info.put("deadlineCutOff", false)
+                val lastTiming = sourceTiming["${indexer.id}:search"]
+                info.put(
+                    "lastCatalogLatencyMs",
+                    lastTiming?.first ?: JSONObject.NULL
+                )
+                info.put(
+                    "lastCatalogDeadlineCutOff",
+                    lastTiming?.second ?: JSONObject.NULL
+                )
+                info.put("relevanceFallback", filtered.fallbackUsed)
                 info.put("rawCount", outcome.items.size)
                 info.put("relevantCount", filtered.kept.size)
                 info.put("filteredCount", filtered.kept.size)
@@ -1167,20 +1463,44 @@ object BridgeLogic {
                 prefs.easynewsPassword.isNotEmpty()
         )
         if (prefs.easynewsSearchReady()) {
+            val searchStartedNs = System.nanoTime()
+            // Debug gets the reference implementation's 20s budget;
+            // a slow-but-working Easynews answers here and warms the
+            // cache for the 7s catalog deadline.
             val outcome = Easynews.search(
-                prefs.easynewsUsername.trim(), prefs.easynewsPassword, q
+                prefs.easynewsUsername.trim(), prefs.easynewsPassword, q,
+                timeoutMs = 20_000
             )
+            val latencyMs =
+                (System.nanoTime() - searchStartedNs) / 1_000_000L
             val filtered = Relevance.filter(q, outcome.items) { it.filename }
             recordStatus(
                 Easynews.SOURCE_ID,
                 outcomeStatus(
-                    Easynews.SOURCE_ID, outcome.items.size, filtered.kept.size,
-                    outcome.error, rateLimited = false
-                )
+                    Easynews.SOURCE_ID, outcome.rawDataCount, filtered.kept.size,
+                    outcome.error, rateLimited = false,
+                    fallbackUsed = filtered.fallbackUsed
+                ),
+                addon = "search"
             )
             easy.put("searchStatus", outcome.status)
             easy.put("error", outcome.error ?: JSONObject.NULL)
-            easy.put("rawCount", outcome.items.size)
+            easy.put("latencyMs", latencyMs)
+            easy.put("deadlineCutOff", false)
+            val lastTiming = sourceTiming["${Easynews.SOURCE_ID}:search"]
+            easy.put("lastCatalogLatencyMs", lastTiming?.first ?: JSONObject.NULL)
+            easy.put(
+                "lastCatalogDeadlineCutOff",
+                lastTiming?.second ?: JSONObject.NULL
+            )
+            easy.put("relevanceFallback", filtered.fallbackUsed)
+            easy.put("rawCount", outcome.rawDataCount)
+            easy.put("parsedCount", outcome.items.size)
+            easy.put("resultsTotal", outcome.resultsTotal)
+            easy.put("returned", outcome.returned)
+            easy.put("hidden", outcome.hidden)
+            easy.put("fromCache", outcome.fromCache)
+            easy.put("shapeHint", outcome.shapeHint ?: JSONObject.NULL)
             easy.put("relevantCount", filtered.kept.size)
             easy.put("filteredCount", filtered.kept.size)
             easy.put("count", filtered.kept.size)
@@ -1201,26 +1521,62 @@ object BridgeLogic {
     // NZB resolution
     // ------------------------------------------------------------------
 
-    private fun resolveNzbFile(nzbUrl: String): NzbFile? {
+    /**
+     * Download and classify an NZB. A direct video file (or one
+     * dominant non-archive file with an obfuscated name) is
+     * STREAMABLE and gets fileIdx. Archive-only releases are PACKED:
+     * NuVio reports those as damaged / not streamable, so callers
+     * hide or label them. Fetch failures are kept distinct so a
+     * transient quota/network error is not mislabelled as packed.
+     */
+    private fun resolveNzbFile(nzbUrl: String): NzbResolution {
         val cached = nzbFileCache[nzbUrl]
         if (cached != null && System.currentTimeMillis() - cached.first < NZB_FILE_CACHE_MS) {
             return cached.second
         }
         val res = httpGet(nzbUrl, UA_APP, "application/xml, text/xml, */*")
-        if (res.error != null || res.status !in 200..299) return null
+        if (res.error != null || res.status !in 200..299) {
+            return NzbResolution(null, NzbKind.FETCH_FAILED)
+        }
         val files = parseNzbFiles(res.body)
+        val totalBytes = files.sumOf { it.third }
         var best: NzbFile? = null
+        var sawArchive = false
         files.forEachIndexed { i, f ->
-            if (VIDEO_EXT_RE.containsMatchIn(f.second) &&
+            val name = f.second
+            if (ARCHIVE_EXT_RE.containsMatchIn(name)) sawArchive = true
+            if (VIDEO_EXT_RE.containsMatchIn(name) &&
+                !SAMPLE_RE.containsMatchIn(name) &&
+                !SAMPLE_RE.containsMatchIn(f.first) &&
                 (best == null || f.third > best!!.size)
             ) {
-                best = NzbFile(i, f.second, f.third)
+                best = NzbFile(i, name, f.third)
             }
         }
-        if (best != null) {
-            nzbFileCache[nzbUrl] = System.currentTimeMillis() to best!!
+        if (best == null && totalBytes > 0) {
+            // Obfuscated filename: no video extension anywhere, but
+            // one non-archive, non-sidecar file is essentially the
+            // whole release. That file is the video.
+            files.forEachIndexed { i, f ->
+                val name = f.second
+                if (!ARCHIVE_EXT_RE.containsMatchIn(name) &&
+                    !OTHER_EXT_RE.containsMatchIn(name) &&
+                    !SAMPLE_RE.containsMatchIn(name) &&
+                    !SAMPLE_RE.containsMatchIn(f.first) &&
+                    f.third * 5 >= totalBytes * 4 &&
+                    (best == null || f.third > best!!.size)
+                ) {
+                    best = NzbFile(i, name, f.third)
+                }
+            }
         }
-        return best
+        val resolution = when {
+            best != null -> NzbResolution(best, NzbKind.STREAMABLE)
+            sawArchive -> NzbResolution(null, NzbKind.PACKED)
+            else -> NzbResolution(null, NzbKind.UNRESOLVED)
+        }
+        nzbFileCache[nzbUrl] = System.currentTimeMillis() to resolution
+        return resolution
     }
 
     /** Files in the NZB as (subject, name, total segment bytes), in document order. */
@@ -1235,7 +1591,10 @@ object BridgeLogic {
             }
             val quoted = QUOTED_RE.find(subject)?.groupValues?.get(1)
             val extTok = EXT_TOKEN_RE.find(subject)?.groupValues?.get(1)
-            val name = (quoted ?: extTok ?: subject.split(Regex("\\s+")).firstOrNull() ?: subject)
+            val dotted = subject.split(Regex("\\s+"))
+                .firstOrNull { it.contains('.') && !it.startsWith("[") }
+            val name = (quoted ?: extTok ?: dotted
+                ?: subject.split(Regex("\\s+")).firstOrNull() ?: subject)
                 .trim()
             files.add(Triple(subject, name, bytes))
         }
@@ -1327,11 +1686,24 @@ object BridgeLogic {
     private val SEG_RE = Regex("<segment[^>]*bytes=\"(\\d+)\"[^>]*>", RegexOption.IGNORE_CASE)
     private val QUOTED_RE = Regex("\"([^\"]+)\"")
     private val EXT_TOKEN_RE = Regex(
-        "([^\\s\"]+\\.(?:mkv|mp4|avi|m2ts|ts|wmv|mov))",
+        "([^\\s\"]+\\.(?:mkv|mp4|avi|m2ts|ts|wmv|mov|m4v|mpg|mpeg|webm|flv|divx|" +
+            "rar|r\\d{2}|zip|7z|tar|gz|par2|nfo|sfv|srr|txt|jpg|jpeg|png|gif|srt|sub|idx|rev|\\d{3}))",
         RegexOption.IGNORE_CASE
     )
     private val VIDEO_EXT_RE = Regex(
-        "\\.(mkv|mp4|avi|m2ts|ts|wmv|mov)$",
+        "\\.(mkv|mp4|avi|m2ts|ts|wmv|mov|m4v|mpg|mpeg|webm|flv|divx)$",
+        RegexOption.IGNORE_CASE
+    )
+    private val ARCHIVE_EXT_RE = Regex(
+        "\\.(rar|r\\d{2}|zip|7z|tar|gz|bz2|xz|\\d{3})$",
+        RegexOption.IGNORE_CASE
+    )
+    private val OTHER_EXT_RE = Regex(
+        "\\.(par2|nfo|sfv|srr|txt|jpg|jpeg|png|gif|srt|sub|idx|rev)$",
+        RegexOption.IGNORE_CASE
+    )
+    private val SAMPLE_RE = Regex(
+        "(^|[^a-z0-9])sample([^a-z0-9]|$)",
         RegexOption.IGNORE_CASE
     )
     private val RESOLUTION_RE = Regex(
