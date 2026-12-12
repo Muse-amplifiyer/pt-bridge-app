@@ -38,7 +38,8 @@ jobs:
       - name: Prepare APK
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk dist/pt-bridge-v1.3.4.apk
+          VERSION=$(grep -o 'versionName = "[^"]*"' app/build.gradle.kts | head -1 | cut -d'"' -f2)
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/pt-bridge-v${VERSION}.apk"
           ls -la dist
 
       - name: Upload workflow artifact
@@ -54,7 +55,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then TAG="v1.3.4"; fi
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then TAG="v$(grep -o 'versionName = "[^"]*"' app/build.gradle.kts | head -1 | cut -d'"' -f2)"; fi
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" \
               --title "PT Bridge $TAG" \
