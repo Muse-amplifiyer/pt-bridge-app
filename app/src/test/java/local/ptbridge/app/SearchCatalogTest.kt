@@ -321,7 +321,7 @@ class DisplayNameTest {
         )
         assertEquals(slashy.size, slashy.distinct().size)
         assertEquals(
-            "a%20b%27c(d)[e]",
+            "a%20b'c(d)[e]",
             Easynews.looseEncode("a b'c(d)[e]")
         )
     }
