@@ -53,6 +53,18 @@ object Poster {
             ?: PALETTE[abs(indexerId.hashCode()) % PALETTE.size]
         canvas.drawColor(bg)
 
+        // Bright inset frame so the tile reads unmistakably as a
+        // poster (generated art), never as a blank/missing image.
+        val frame = Paint().apply {
+            color = Color.WHITE
+            style = Paint.Style.STROKE
+            strokeWidth = 14f
+            isAntiAlias = true
+        }
+        canvas.drawRect(
+            RectF(18f, 18f, width - 18f, height - 18f), frame
+        )
+
         // Subtle darker band at the bottom.
         val band = Paint().apply {
             color = Color.argb(70, 0, 0, 0)
@@ -81,7 +93,7 @@ object Poster {
             )
         }
         val maxWidth = width * 0.86f
-        var textSize = 96f
+        var textSize = 128f
         var lines: List<String>
         while (true) {
             namePaint.textSize = textSize

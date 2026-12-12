@@ -254,7 +254,10 @@ object Easynews {
         if (thumbBase.isEmpty() || hash.length < 3 || slug.isEmpty()) {
             return ""
         }
-        val base = if (thumbBase.endsWith("/")) thumbBase else "$thumbBase/"
+        // Exactly one slash between base and shard, whatever the
+        // response's thumbURL ended with (reference concatenation
+        // assumes the base is slash-ready; normalize defensively).
+        val base = thumbBase.trim().trimEnd('/') + "/"
         return base + hash.take(3) + "/pr-" + hash + ".jpg/th-" +
             NntpConfig.pctEncode(slug) + ".jpg"
     }

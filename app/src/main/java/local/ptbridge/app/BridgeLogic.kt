@@ -2799,6 +2799,10 @@ object BridgeLogic {
                 filtered.kept.count { it.thumbnailUrl.isNotEmpty() }
             )
             easy.put("hasThumbUrl", outcome.hasThumbUrl)
+            // Screenshot proxy outcomes (reason only, never URLs).
+            easy.put("lastImgError", ImageProxy.lastFailure ?: JSONObject.NULL)
+            easy.put("imgOk", ImageProxy.imgOk())
+            easy.put("imgFail", ImageProxy.imgFail())
             easy.put("itemKeys", JSONArray(outcome.itemKeys))
             easy.put("parsedCount", outcome.items.size)
             easy.put("resultsTotal", outcome.resultsTotal)

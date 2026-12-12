@@ -259,6 +259,34 @@ class DisplayNameTest {
     }
 
     @Test
+    fun easynewsThumbnailConstruction() {
+        // Exactly one slash before the shard, slug percent-encoded.
+        assertEquals(
+            "https://example.com/thumbs/abc/pr-abcdef.jpg/" +
+                "th-My%20Title%20%282002%29.jpg",
+            Easynews.constructedThumbnail(
+                "https://example.com/thumbs", "abcdef", "My Title (2002)"
+            )
+        )
+        assertEquals(
+            "https://example.com/thumbs/abc/pr-abcdef.jpg/th-x.jpg",
+            Easynews.constructedThumbnail(
+                "https://example.com/thumbs//", "abcdef", "x"
+            )
+        )
+        assertEquals(
+            "",
+            Easynews.constructedThumbnail("", "abcdef", "x")
+        )
+        assertEquals(
+            "",
+            Easynews.constructedThumbnail(
+                "https://example.com/thumbs", "ab", "x"
+            )
+        )
+    }
+
+    @Test
     fun rewriteUrlHostKeepsPath() {
         assertEquals(
             "http://127.0.0.1:8977/tok/img/abc",

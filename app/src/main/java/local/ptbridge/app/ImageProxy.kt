@@ -6,6 +6,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Screenshot/thumbnail proxy for search results.
@@ -38,6 +39,25 @@ object ImageProxy {
     private const val REGISTRY_CAP = 4000
 
     private val registry = ConcurrentHashMap<String, Entry>()
+
+    // Diagnostics: last upstream failure reason (status / redirect /
+    // content-type / exception class — never a URL or credential)
+    // plus upstream outcome counters, surfaced in the request log
+    // and debug search so "fallback art" is explainable.
+    @Volatile
+    var lastFailure: String? = null
+        private set
+
+    private val okCount = AtomicInteger(0)
+    private val failCount = AtomicInteger(0)
+
+    fun imgOk(): Int = okCount.get()
+    fun imgFail(): Int = failCount.get()
+
+    private fun noteFailure(reason: String) {
+        lastFailure = reason
+        failCount.incrementAndGet()
+    }
 
     // Access-ordered memory cache, guarded by its own lock.
     private val memory = LinkedHashMap<String, Image>(64, 0.75f, true)
@@ -95,8 +115,13 @@ object ImageProxy {
             putMemory(id, image)
             return image
         }
-        val entry = registry[id] ?: return null
+        val entry = registry[id]
+        if (entry == null) {
+            noteFailure("unknown image id")
+            return null
+        }
         val image = fetchUpstream(prefs, entry) ?: return null
+        okCount.incrementAndGet()
         putMemory(id, image)
         writeDisk(id, image)
         return image
@@ -138,6 +163,7 @@ object ImageProxy {
             null
         }
         try {
+            var redirects = 0
             for (hop in 0..3) {
                 val conn = URL(current).openConnection() as HttpURLConnection
                 conn.connectTimeout = 3000
@@ -158,31 +184,58 @@ object ImageProxy {
                 ) {
                     val location = conn.getHeaderField("Location")
                     conn.disconnect()
-                    if (location.isNullOrEmpty()) return null
+                    if (location.isNullOrEmpty()) {
+                        noteFailure("upstream $status redirect, no location")
+                        return null
+                    }
+                    redirects++
                     current = URL(URL(current), location).toString()
                     continue
                 }
                 if (status !in 200..299) {
                     conn.disconnect()
+                    noteFailure(
+                        "upstream $status" +
+                            if (redirects > 0) {
+                                " after $redirects redirect(s)"
+                            } else {
+                                ""
+                            }
+                    )
                     return null
                 }
                 val contentType = conn.contentType
                     ?.substringBefore(';')?.trim()?.lowercase()
                 val bytes = conn.inputStream.use { readCapped(it) }
                 conn.disconnect()
-                if (bytes == null || bytes.isEmpty()) return null
+                if (bytes == null) {
+                    noteFailure("upstream image oversize")
+                    return null
+                }
+                if (bytes.isEmpty()) {
+                    noteFailure("upstream empty body")
+                    return null
+                }
                 val sniffed = sniffContentType(bytes)
                 val type = when {
                     contentType != null && contentType.startsWith("image/") ->
                         contentType
                     sniffed != null -> sniffed
-                    else -> return null // not an image (login page etc.)
+                    else -> {
+                        // Not an image (login page etc.).
+                        noteFailure(
+                            "not an image (${contentType ?: "no content-type"})"
+                        )
+                        return null
+                    }
                 }
                 return Image(bytes, type)
             }
+            noteFailure("too many redirects")
         } catch (e: Exception) {
             // Upstream image failures are routine; caller falls back
             // to the generated poster. Never log the URL.
+            noteFailure("fetch ${e.javaClass.simpleName}")
         }
         return null
     }

@@ -359,7 +359,8 @@ class HttpServer(
                     if (proxied != null) {
                         "img -> 200 (proxied screenshot)"
                     } else {
-                        "img -> 200 (fallback art)"
+                        "img -> 200 (fallback art: " +
+                            (ImageProxy.lastFailure ?: "unknown") + ")"
                     }
                 )
                 respondBytes(
