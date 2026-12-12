@@ -44,10 +44,10 @@ import java.util.concurrent.TimeUnit
  */
 object BridgeLogic {
 
-    const val VERSION = "1.3.3"
+    const val VERSION = "1.3.4"
 
     // Indexers ask for a User-Agent that represents the application.
-    private const val UA_APP = "pt-bridge-app/1.3.3"
+    private const val UA_APP = "pt-bridge-app/1.3.4"
     private const val UA_BROWSER =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -80,9 +80,11 @@ object BridgeLogic {
     // Shown in the app UI so a source missing from NuVio results is
     // explainable without opening the debug URL. No secrets in text.
     private val sourceStatus = ConcurrentHashMap<String, Pair<Long, String>>()
-    // "sourceIndex|itemId" -> (timestamp, title). Source meta titles
-    // are stable; caching avoids a meta fetch on every stream request.
-    private val metaTitleCache = ConcurrentHashMap<String, Pair<Long, String>>()
+    // "sourceIndex|baseHash|metaId" -> (timestamp, parsed meta).
+    // Source meta is stable; caching avoids a meta fetch on every
+    // stream request. The whole meta (name + videos list) is kept
+    // so episode titles inside a pack/series resolve from cache too.
+    private val metaCache = ConcurrentHashMap<String, Pair<Long, MetaInfo>>()
     private const val META_TITLE_CACHE_MS = 24L * 60L * 60L * 1000L // 24h
     // Last NuVio-facing search timing per source+addon, for debug.
     private val sourceTiming = ConcurrentHashMap<String, Pair<Long, Boolean>>()
@@ -202,9 +204,15 @@ object BridgeLogic {
         var nntpProviders: List<JSONObject> = emptyList()
         var metaOk: Boolean = false
         // Where the title came from: "embedded" (decoded from the
-        // item id itself) or "meta" (source addon meta lookup).
+        // item id itself), "meta" (source addon meta lookup), or
+        // "meta-episode" (the requested video's own title from the
+        // meta videos list, for pack/series items).
         var titleSource: String? = null
         var releaseName: String? = null
+        // For pack/series items: the episode's own title and the
+        // containing pack/series name, when known.
+        var episodeTitle: String? = null
+        var packName: String? = null
         var queries: List<String> = emptyList()
         val perIndexer = LinkedHashMap<String, JSONObject>()
         var itemsFound: Int = 0
@@ -235,6 +243,8 @@ object BridgeLogic {
             o.put("metaOk", metaOk)
             o.put("titleSource", titleSource ?: JSONObject.NULL)
             releaseName?.let { o.put("releaseName", it) }
+            episodeTitle?.let { o.put("episodeTitle", it) }
+            packName?.let { o.put("packName", it) }
             o.put("queries", JSONArray(queries))
             val per = JSONObject()
             for ((name, info) in perIndexer) per.put(name, info)
@@ -292,6 +302,8 @@ object BridgeLogic {
         d.routedSource?.let { sb.append("\nrouted: ").append(it) }
         d.titleSource?.let { sb.append("\ntitle source: ").append(it) }
         d.releaseName?.let { sb.append("\ntitle: ").append(it) }
+        d.episodeTitle?.let { sb.append("\nepisode title: ").append(it) }
+        d.packName?.let { sb.append("\npack: ").append(it) }
         if (d.queries.isNotEmpty()) {
             sb.append("\nqueries: ").append(d.queries.joinToString(" | "))
         }
@@ -317,7 +329,7 @@ object BridgeLogic {
         rateLimitedUntil.clear()
         itemByRef.clear()
         sourceStatus.clear()
-        metaTitleCache.clear()
+        metaCache.clear()
         sourceTiming.clear()
         lastStreamDiag = null
         synchronized(declaredLock) {
@@ -667,55 +679,205 @@ object BridgeLogic {
         val bases: List<String>
     )
 
+    /** One entry of a meta videos list (an episode/video in a pack). */
+    internal data class MetaVideo(
+        val id: String,
+        val title: String,
+        val season: Int?,
+        val episode: Int?
+    )
+
+    /** Parsed source meta: display name plus its videos list. */
+    internal data class MetaInfo(
+        val name: String,
+        val videos: List<MetaVideo>
+    )
+
     /**
-     * Fetch an item's title from a source addon's meta endpoint
-     * (cached 24h). Returns null on any failure; the reason is added
-     * to [diag] notes. The base URL is never logged or reported.
+     * Parse a source meta response. Standard shape:
+     * {"meta": {"name": ..., "videos": [{"id", "title", "season",
+     * "episode"}, ...]}}. Returns null when there is no meta object
+     * or it carries neither a name nor any videos.
      */
-    private fun fetchSourceTitle(
+    internal fun parseMeta(body: String): MetaInfo? {
+        val meta = try {
+            JSONObject(body).optJSONObject("meta")
+        } catch (e: Exception) {
+            null
+        } ?: return null
+        val name = meta.optString("name").ifEmpty { meta.optString("title") }
+            .trim()
+        val videos = mutableListOf<MetaVideo>()
+        val arr = meta.optJSONArray("videos")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val v = arr.optJSONObject(i) ?: continue
+                fun num(field: String): Int? {
+                    val n = v.optInt(field, Int.MIN_VALUE)
+                    if (n != Int.MIN_VALUE) return n
+                    return v.optString(field).trim().toIntOrNull()
+                }
+                videos.add(
+                    MetaVideo(
+                        id = v.optString("id").trim(),
+                        title = v.optString("title")
+                            .ifEmpty { v.optString("name") }.trim(),
+                        season = num("season"),
+                        episode = num("episode")
+                    )
+                )
+            }
+        }
+        if (name.isEmpty() && videos.isEmpty()) return null
+        return MetaInfo(name, videos)
+    }
+
+    /** Trailing ":number" segments of an id ("mp-x:1:1" -> 2). */
+    internal fun trailingNumericSegments(id: String): Int {
+        var count = 0
+        var rest = id
+        while (true) {
+            val tail = rest.substringAfterLast(':', "")
+            if (tail.isEmpty() || !tail.all { it.isDigit() }) break
+            count++
+            rest = rest.substringBeforeLast(':')
+            if (rest.isEmpty()) break
+        }
+        return count
+    }
+
+    /**
+     * Parent ids for episode-style ids, nearest first: strip one
+     * trailing numeric segment, then two ("mp-x:1:1" -> "mp-x:1",
+     * "mp-x"). Only numeric segments are stripped, and a parent must
+     * still look like an id (letters plus a ':' or '-'), so a plain
+     * "porndb:12345" never degrades to "porndb".
+     */
+    internal fun parentIds(id: String): List<String> {
+        val parents = mutableListOf<String>()
+        var rest = id
+        repeat(2) {
+            val tail = rest.substringAfterLast(':', "")
+            if (tail.isEmpty() || !tail.all { it.isDigit() }) return parents
+            rest = rest.substringBeforeLast(':')
+            if (rest.length >= 3 && rest.any { it.isLetter() } &&
+                (rest.contains(':') || rest.contains('-'))
+            ) {
+                parents.add(rest)
+            }
+        }
+        return parents
+    }
+
+    /**
+     * The requested video's own title from a meta videos list:
+     * exact id match first, then season/episode numbers parsed from
+     * the requested id's trailing segments matched against each
+     * video's season/episode fields (or its own id's trailing
+     * numbers). Null when nothing matches — searching the pack name
+     * instead would return generic pack results, not this episode.
+     */
+    internal fun episodeTitleFor(meta: MetaInfo, requestedId: String): String? {
+        if (meta.videos.isEmpty()) return null
+        meta.videos.firstOrNull {
+            it.id == requestedId && it.title.isNotEmpty()
+        }?.let { return it.title }
+        val numeric = requestedId.split(':')
+            .takeLastWhile { seg -> seg.isNotEmpty() && seg.all { it.isDigit() } }
+            .mapNotNull { it.toIntOrNull() }
+        if (numeric.isEmpty()) return null
+        val wantSeason = if (numeric.size >= 2) numeric[numeric.size - 2] else null
+        val wantEpisode = numeric.last()
+        fun matches(v: MetaVideo): Boolean {
+            val vNumeric = v.id.split(':')
+                .takeLastWhile { seg ->
+                    seg.isNotEmpty() && seg.all { it.isDigit() }
+                }
+                .mapNotNull { it.toIntOrNull() }
+            val vSeason = v.season
+                ?: if (vNumeric.size >= 2) vNumeric[vNumeric.size - 2] else null
+            val vEpisode = v.episode ?: vNumeric.lastOrNull()
+            if (vEpisode != wantEpisode) return false
+            return wantSeason == null || vSeason == null || vSeason == wantSeason
+        }
+        return meta.videos.firstOrNull { it.title.isNotEmpty() && matches(it) }
+            ?.title
+    }
+
+    // Pack-naming words: they describe the container, not the scene,
+    // so they must not become search terms ("Mega Pack" alone
+    // matches every pack on the indexer).
+    private val PACK_WORDS = setOf("mega", "pack", "megapack")
+
+    /**
+     * Search title for an episode inside a pack/series: the
+     * episode's own title, prefixed with the pack's first token
+     * (usually the studio) when the episode title doesn't already
+     * carry it. cleanTitle then yields studio+episode, episode-only
+     * and tail variants from this one string.
+     */
+    internal fun episodeSearchTitle(packName: String?, episodeTitle: String): String {
+        val studio = packName?.let { titleTokens(it) }
+            ?.firstOrNull { it.lowercase() !in PACK_WORDS }
+            ?: return episodeTitle
+        if (studio.length < 3) return episodeTitle
+        val episodeTokens = titleTokens(episodeTitle).map { it.lowercase() }
+        if (studio.lowercase() in episodeTokens) return episodeTitle
+        return "$studio $episodeTitle"
+    }
+
+    /**
+     * Fetch and parse an item's meta from a source addon (cached
+     * 24h). Returns null on any failure; the reason is added to
+     * [diag] notes only when [noteFailures] (fallback attempts stay
+     * quiet so notes don't fill with repeated failures). The base
+     * URL is never logged or reported.
+     */
+    private fun fetchSourceMeta(
         source: SourceAddon,
         base: String,
         metaType: String,
-        id: String,
-        diag: Diag?
-    ): String? {
-        val cacheKey = "${source.index}|${base.hashCode()}|$id"
-        val cached = metaTitleCache[cacheKey]
+        metaId: String,
+        diag: Diag?,
+        noteFailures: Boolean
+    ): MetaInfo? {
+        val cacheKey = "${source.index}|${base.hashCode()}|$metaType|$metaId"
+        val cached = metaCache[cacheKey]
         if (cached != null &&
             System.currentTimeMillis() - cached.first < META_TITLE_CACHE_MS
         ) {
             return cached.second
         }
         val metaUrl = base + "/meta/" + metaType + "/" +
-            enc(id) + ".json"
+            enc(metaId) + ".json"
         val metaRes = httpGet(metaUrl, UA_BROWSER, null)
         if (metaRes.error != null) {
-            diag?.notes?.add(
-                "${source.label} meta fetch failed: ${metaRes.error}"
-            )
+            if (noteFailures) {
+                diag?.notes?.add(
+                    "${source.label} meta fetch failed: ${metaRes.error}"
+                )
+            }
             return null
         }
         if (metaRes.status !in 200..299) {
-            diag?.notes?.add(
-                "${source.label} meta fetch failed: HTTP ${metaRes.status} " +
-                    "(the ${source.label.lowercase()} URL in the app is " +
-                    "probably wrong — paste the full manifest URL)"
-            )
+            if (noteFailures) {
+                diag?.notes?.add(
+                    "${source.label} meta fetch failed: HTTP ${metaRes.status} " +
+                        "(the ${source.label.lowercase()} URL in the app is " +
+                        "probably wrong — paste the full manifest URL)"
+                )
+            }
             return null
         }
-        val title = try {
-            val meta = JSONObject(metaRes.body).optJSONObject("meta")
-            val name = meta?.optString("name") ?: ""
-            if (name.isNotEmpty()) name else (meta?.optString("title") ?: "")
-        } catch (e: Exception) {
-            ""
-        }
-        if (title.isEmpty()) {
-            diag?.notes?.add("${source.label} meta had no name/title")
+        val meta = parseMeta(metaRes.body)
+        if (meta == null) {
+            if (noteFailures) {
+                diag?.notes?.add("${source.label} meta had no name/title")
+            }
             return null
         }
-        metaTitleCache[cacheKey] = System.currentTimeMillis() to title
-        return title
+        metaCache[cacheKey] = System.currentTimeMillis() to meta
+        return meta
     }
 
     /**
@@ -820,6 +982,12 @@ object BridgeLogic {
         //    title in the id itself wins — no meta lookup needed.
         //    Otherwise source meta: routed source first (every
         //    configured base in order), then the fallback source.
+        //    Pack/series items resolve to the requested video's own
+        //    title from the meta videos list (exact id, then
+        //    season/episode numbers), retrying parent ids when the
+        //    full id's meta fails or carries no matching video —
+        //    searching the pack name alone returns generic pack
+        //    results, not the episode.
         var releaseName: String? = null
         val embedded = embeddedTitle(id)
         if (embedded != null) {
@@ -835,6 +1003,14 @@ object BridgeLogic {
                 )
                 return finish(empty, "source URL not set")
             }
+            // An id ending in :season:episode (or a meta that turns
+            // out to carry a videos list) is an episode inside a
+            // pack/series: only its own title is worth searching.
+            val trailingNumeric = trailingNumericSegments(id)
+            var sawVideos = false
+            var packFallback: String? = null
+            var packFallbackSource: SourceAddon? = null
+            var firstAttempt = true
             for (source in ordered) {
                 if (releaseName != null) break
                 // Meta type: the type the client asked for, with the
@@ -855,22 +1031,90 @@ object BridgeLogic {
                 for (metaType in metaTypes) {
                     if (releaseName != null) break
                     for (base in source.bases) {
-                        releaseName =
-                            fetchSourceTitle(source, base, metaType, id, diag)
-                        if (releaseName != null) {
-                            diag.titleSource = "meta"
-                            diag.routedSource =
-                                if (source.index == 1) "source"
-                                else "second-source"
-                            break
+                        var answered = false
+                        for (metaId in listOf(id) + parentIds(id)) {
+                            val meta = fetchSourceMeta(
+                                source, base, metaType, metaId, diag,
+                                noteFailures = firstAttempt
+                            )
+                            firstAttempt = false
+                            if (meta == null) continue
+                            answered = true
+                            if (meta.videos.isNotEmpty()) sawVideos = true
+                            val episode = episodeTitleFor(meta, id)
+                            if (episode != null) {
+                                diag.episodeTitle = episode
+                                diag.packName = meta.name.ifEmpty { null }
+                                diag.titleSource = "meta-episode"
+                                diag.routedSource =
+                                    if (source.index == 1) "source"
+                                    else "second-source"
+                                diag.notes.add(
+                                    "episode title from pack contents" +
+                                        (diag.packName?.let { "; pack: $it" }
+                                            ?: "")
+                                )
+                                releaseName =
+                                    episodeSearchTitle(meta.name, episode)
+                                break
+                            }
+                            if (meta.name.isNotEmpty() &&
+                                packFallback == null
+                            ) {
+                                packFallback = meta.name
+                                packFallbackSource = source
+                            }
+                            // A plain item (no videos list, not an
+                            // episode-style id): the meta name is the
+                            // title, done. Episode-style ids keep
+                            // trying parent ids for the videos list.
+                            if (meta.videos.isEmpty() &&
+                                trailingNumeric < 2 &&
+                                meta.name.isNotEmpty()
+                            ) {
+                                releaseName = meta.name
+                                diag.titleSource = "meta"
+                                diag.routedSource =
+                                    if (source.index == 1) "source"
+                                    else "second-source"
+                                break
+                            }
                         }
+                        if (releaseName != null) break
+                        // A base that answered is authoritative for
+                        // this source+type; only failed bases fall
+                        // through to the next configured base.
+                        if (answered) break
                     }
+                }
+            }
+            if (releaseName == null) {
+                val episodeStyle = trailingNumeric >= 2 ||
+                    (sawVideos && trailingNumeric >= 1)
+                if (episodeStyle) {
+                    // Searching the pack name would return generic
+                    // pack results, not this episode. No streams
+                    // beats wrong streams; say why in debug.
+                    diag.packName = packFallback
+                    diag.notes.add(
+                        "episode title not found in pack contents" +
+                            (packFallback?.let { " (pack: $it)" } ?: "") +
+                            "; not searching the pack name alone"
+                    )
+                    return finish(empty, "episode title not found")
+                }
+                if (packFallback != null) {
+                    releaseName = packFallback
+                    diag.titleSource = "meta"
+                    diag.routedSource =
+                        if (packFallbackSource?.index == 1) "source"
+                        else "second-source"
                 }
             }
         }
         if (releaseName == null) return finish(empty, "title lookup failed")
         diag.metaOk = true
-        diag.releaseName = releaseName
+        diag.releaseName = diag.episodeTitle ?: releaseName
 
         // 2. Clean filename -> query candidates, most specific first.
         //    Each indexer tries them in order, stops at first hits, then a
@@ -913,6 +1157,8 @@ object BridgeLogic {
         // exact). Wrong-scene results from the same studio die here;
         // no streams beats wrong streams.
         val relevanceTerms = Relevance.terms(queries.firstOrNull() ?: releaseName)
+            .filter { it !in PACK_WORDS }
+            .ifEmpty { Relevance.terms(queries.firstOrNull() ?: releaseName) }
 
         // 3. Query every enabled indexer in parallel.
         data class Scored(val indexer: Indexer, val item: NzbItem, val score: Int)
@@ -2173,6 +2419,13 @@ object BridgeLogic {
             i++
         }
         tokens = tokens.filter { !FULL_DATE.matches(it) }.toMutableList()
+        // Pack-naming words describe the container, not the scene;
+        // as query terms they match every pack on the indexer.
+        val withoutPackWords =
+            tokens.filter { it.lowercase() !in PACK_WORDS }
+        if (withoutPackWords.isNotEmpty()) {
+            tokens = withoutPackWords.toMutableList()
+        }
         val studio = tokens.firstOrNull() ?: ""
         val rest = tokens.drop(1).filter { !it.equals("and", ignoreCase = true) }
         val titleTail = rest.takeLast(3)
@@ -2222,6 +2475,9 @@ object BridgeLogic {
             tokens = tokens.dropLast(1)
         }
         tokens = tokens.filter { !FULL_DATE.matches(it) }
+        val withoutPackWords =
+            tokens.filter { it.lowercase() !in PACK_WORDS }
+        if (withoutPackWords.isNotEmpty()) tokens = withoutPackWords
         // Drop a YY.MM.DD triple so it cannot pollute concatenations.
         val dateIdx = (0 until tokens.size - 2).firstOrNull { idx ->
             DATE_PART.matches(tokens[idx]) &&

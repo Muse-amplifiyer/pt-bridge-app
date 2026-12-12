@@ -11,8 +11,8 @@ android {
         applicationId = "local.ptbridge.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 9
-        versionName = "1.3.3"
+        versionCode = 10
+        versionName = "1.3.4"
         // No abiFilters: the app is pure Kotlin with no native libraries,
         // so one universal APK installs on arm64 and 32-bit phones alike.
     }

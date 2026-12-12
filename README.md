@@ -299,7 +299,11 @@ scheme  login       hostname     port connections
 - Bridge addon: item ID routed by type to its source addon (movie →
   first source, the second source's type → second source; shared ID
   prefixes fall back to the other source) → source meta title
-  (cached 24h) → cleaned search queries (+ studio fallback) → every
+  (cached 24h; for pack/series items, the requested video's own
+  title from the meta videos list — exact ID, then season/episode
+  numbers, retrying parent IDs — prefixed with the pack's studio
+  token, never the pack name alone) → cleaned search queries
+  (+ studio fallback) → every
   PT Bridge-enabled indexer searched in parallel (its PT Bridge
   category, default `6000`) → relevance floor against the item title
   → rank by title match → download top NZBs and
