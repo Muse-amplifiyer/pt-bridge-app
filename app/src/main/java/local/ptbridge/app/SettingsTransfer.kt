@@ -37,7 +37,7 @@ data class SettingsSnapshot(
     }
 }
 
-class SettingsTransferException(message: String) : Exception(message)
+open class SettingsTransferException(message: String) : Exception(message)
 
 class SettingsPassphraseRequiredException :
     SettingsTransferException("This settings file is encrypted.")
