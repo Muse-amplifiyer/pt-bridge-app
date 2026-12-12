@@ -347,7 +347,10 @@ scheme  login       hostname     port connections
   when it provides one, fetched through the app's image proxy
   (`/{token}/img/{id}`) so upstream URLs — which can embed keys or
   need account auth — never reach the client; images cache in memory
-  and on disk (bounded). Releases without a screenshot get generated
+  and on disk (bounded). Where a source's preview address has
+  several plausible constructions, the proxy tries them in order
+  and remembers the one that works (debug shows the variant, never
+  the address). Releases without a screenshot get generated
   per-source art. Tapping an indexer release fetches that exact NZB
   (`t=get`), resolves `fileIdx`, and returns the stream; tapping an
   Easynews release returns its direct HTTPS download with auth

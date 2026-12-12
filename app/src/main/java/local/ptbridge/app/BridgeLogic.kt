@@ -46,7 +46,7 @@ import java.util.concurrent.TimeUnit
  */
 object BridgeLogic {
 
-    const val VERSION = "1.4.3"
+    const val VERSION = "1.4.4"
 
     /**
      * Search release id prefix. Must NOT start with another addon's
@@ -2146,9 +2146,9 @@ object BridgeLogic {
                 } else {
                     val queryTerms = filtered?.queryTerms ?: emptyList()
                     kept.forEachIndexed { order, item ->
-                        val imageId = if (item.thumbnailUrl.isNotEmpty()) {
+                        val imageId = if (item.thumbnailVariants.isNotEmpty()) {
                             ImageProxy.register(
-                                item.thumbnailUrl,
+                                item.thumbnailVariants,
                                 Easynews.SOURCE_ID,
                                 Easynews.SOURCE_NAME,
                                 ImageProxy.AuthKind.EASYNEWS
@@ -2803,6 +2803,10 @@ object BridgeLogic {
             easy.put("lastImgError", ImageProxy.lastFailure ?: JSONObject.NULL)
             easy.put("imgOk", ImageProxy.imgOk())
             easy.put("imgFail", ImageProxy.imgFail())
+            easy.put(
+                "imgVariant",
+                ImageProxy.lastVariantNote ?: JSONObject.NULL
+            )
             easy.put("itemKeys", JSONArray(outcome.itemKeys))
             easy.put("parsedCount", outcome.items.size)
             easy.put("resultsTotal", outcome.resultsTotal)

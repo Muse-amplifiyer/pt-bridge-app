@@ -25,11 +25,14 @@ object ImageProxy {
     enum class AuthKind { NONE, EASYNEWS, INDEXER }
 
     private data class Entry(
-        val url: String,
+        // Ordered upstream constructions to try (usually one).
+        val urls: List<String>,
         val sourceId: String,
         val sourceName: String,
         val authKind: AuthKind
-    )
+    ) {
+        val url: String get() = urls.first()
+    }
 
     data class Image(val bytes: ByteArray, val contentType: String)
 
@@ -53,6 +56,15 @@ object ImageProxy {
 
     fun imgOk(): Int = okCount.get()
     fun imgFail(): Int = failCount.get()
+
+    // Which construction variant last succeeded per source (index
+    // only, never a URL), so later fetches try it first and debug
+    // can say a fallback variant was the one that worked.
+    private val preferredVariant = ConcurrentHashMap<String, Int>()
+
+    @Volatile
+    var lastVariantNote: String? = null
+        private set
 
     private fun noteFailure(reason: String) {
         lastFailure = reason
@@ -87,14 +99,27 @@ object ImageProxy {
         sourceId: String,
         sourceName: String,
         authKind: AuthKind
+    ): String = register(listOf(url), sourceId, sourceName, authKind)
+
+    /**
+     * Register ordered upstream constructions for one image. The id
+     * hashes the first construction; on upstream failure the proxy
+     * tries the rest in order (bounded by the list the caller
+     * built) and remembers the working index for the source.
+     */
+    fun register(
+        urls: List<String>,
+        sourceId: String,
+        sourceName: String,
+        authKind: AuthKind
     ): String {
-        val trimmed = url.trim()
-        if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
-            return ""
-        }
-        val id = sha256Hex(trimmed + "|" + authKind.name).take(24)
+        val cleaned = urls.map { it.trim() }.filter {
+            it.startsWith("http://") || it.startsWith("https://")
+        }.distinct()
+        if (cleaned.isEmpty()) return ""
+        val id = sha256Hex(cleaned.first() + "|" + authKind.name).take(24)
         if (registry.size > REGISTRY_CAP) registry.clear()
-        registry[id] = Entry(trimmed, sourceId, sourceName, authKind)
+        registry[id] = Entry(cleaned, sourceId, sourceName, authKind)
         return id
     }
 
@@ -120,7 +145,7 @@ object ImageProxy {
             noteFailure("unknown image id")
             return null
         }
-        val image = fetchUpstream(prefs, entry) ?: return null
+        val image = fetchVariants(prefs, entry) ?: return null
         okCount.incrementAndGet()
         putMemory(id, image)
         writeDisk(id, image)
@@ -135,8 +160,52 @@ object ImageProxy {
         return Image(Poster.png(sourceId, sourceName), "image/png")
     }
 
-    private fun fetchUpstream(prefs: Prefs, entry: Entry): Image? {
-        var current = entry.url
+    /**
+     * Try the entry's constructions in order, preferred variant for
+     * the source first. Each failure already recorded its reason;
+     * the final reason stands when all fail. For Easynews, a 400
+     * with Basic Auth also retries that construction without auth
+     * (auth need is unverified; a public thumbnail host may reject
+     * the header). Bounded: at most the caller's list + one retry.
+     */
+    private fun fetchVariants(prefs: Prefs, entry: Entry): Image? {
+        val preferred = preferredVariant[entry.sourceId]
+        val order = entry.urls.indices.sortedBy {
+            if (it == preferred) 0 else 1
+        }
+        for (index in order) {
+            val url = entry.urls[index]
+            fetchUpstream(prefs, entry, url, sendAuth = true)?.let {
+                noteVariant(entry, index, auth = true)
+                return it
+            }
+            if (entry.authKind == AuthKind.EASYNEWS &&
+                lastFailure?.startsWith("upstream 400") == true
+            ) {
+                fetchUpstream(prefs, entry, url, sendAuth = false)?.let {
+                    noteVariant(entry, index, auth = false)
+                    return it
+                }
+            }
+        }
+        return null
+    }
+
+    private fun noteVariant(entry: Entry, index: Int, auth: Boolean) {
+        if (entry.urls.size > 1 || !auth) {
+            preferredVariant[entry.sourceId] = index
+            lastVariantNote = "variant ${index + 1}/${entry.urls.size}" +
+                if (auth) "" else ", no auth"
+        }
+    }
+
+    private fun fetchUpstream(
+        prefs: Prefs,
+        entry: Entry,
+        startUrl: String,
+        sendAuth: Boolean
+    ): Image? {
+        var current = startUrl
         // Indexer image URLs sometimes need the API key the search
         // used; add it server-side when the URL is on the indexer's
         // own host and does not already carry a key. The key never
@@ -153,7 +222,8 @@ object ImageProxy {
                     "apikey=" + pctEncode(key)
             }
         }
-        val authorization = if (entry.authKind == AuthKind.EASYNEWS &&
+        val authorization = if (sendAuth &&
+            entry.authKind == AuthKind.EASYNEWS &&
             prefs.easynewsSearchReady()
         ) {
             Easynews.authHeader(
@@ -175,7 +245,7 @@ object ImageProxy {
                 conn.setRequestProperty("Accept", "image/*")
                 // Auth only travels to the original host; a redirect
                 // elsewhere (CDN) goes without credentials.
-                if (authorization != null && sameHost(current, entry.url)) {
+                if (authorization != null && sameHost(current, startUrl)) {
                     conn.setRequestProperty("Authorization", authorization)
                 }
                 val status = conn.responseCode

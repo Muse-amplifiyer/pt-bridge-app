@@ -260,18 +260,14 @@ class DisplayNameTest {
 
     @Test
     fun easynewsThumbnailConstruction() {
-        // Exactly one slash before the shard, slug percent-encoded.
+        // Reference-exact concatenation first: thumbURL may be a
+        // prefix the shard completes, so no slash is inserted.
         assertEquals(
-            "https://example.com/thumbs/abc/pr-abcdef.jpg/" +
+            "https://example.com/thumbnails-abc/pr-abcdef.jpg/" +
                 "th-My%20Title%20%282002%29.jpg",
             Easynews.constructedThumbnail(
-                "https://example.com/thumbs", "abcdef", "My Title (2002)"
-            )
-        )
-        assertEquals(
-            "https://example.com/thumbs/abc/pr-abcdef.jpg/th-x.jpg",
-            Easynews.constructedThumbnail(
-                "https://example.com/thumbs//", "abcdef", "x"
+                "https://example.com/thumbnails-", "abcdef",
+                "My Title (2002)"
             )
         )
         assertEquals(
@@ -283,6 +279,50 @@ class DisplayNameTest {
             Easynews.constructedThumbnail(
                 "https://example.com/thumbs", "ab", "x"
             )
+        )
+    }
+
+    @Test
+    fun easynewsThumbnailVariantsOrdered() {
+        val variants = Easynews.thumbnailVariants(
+            "https://example.com/thumbnails-", "abcdef",
+            "My Title (2002)"
+        )
+        // Reference concat, slash-normalized, loose-slug forms,
+        // then pr-only; all distinct and bounded.
+        assertEquals(
+            "https://example.com/thumbnails-abc/pr-abcdef.jpg/" +
+                "th-My%20Title%20%282002%29.jpg",
+            variants[0]
+        )
+        assertEquals(
+            "https://example.com/thumbnails-/abc/pr-abcdef.jpg/" +
+                "th-My%20Title%20%282002%29.jpg",
+            variants[1]
+        )
+        assertEquals(
+            "https://example.com/thumbnails-abc/pr-abcdef.jpg/" +
+                "th-My%20Title%20(2002).jpg",
+            variants[2]
+        )
+        assertEquals(
+            "https://example.com/thumbnails-abc/pr-abcdef.jpg",
+            variants[4]
+        )
+        assertEquals(variants.size, variants.distinct().size)
+        assertTrue(variants.size <= 6)
+        // Slash-ready base collapses duplicate constructions.
+        val slashy = Easynews.thumbnailVariants(
+            "https://example.com/thumbs/", "abcdef", "x"
+        )
+        assertEquals(
+            "https://example.com/thumbs/abc/pr-abcdef.jpg/th-x.jpg",
+            slashy[0]
+        )
+        assertEquals(slashy.size, slashy.distinct().size)
+        assertEquals(
+            "a%20b%27c(d)[e]",
+            Easynews.looseEncode("a b'c(d)[e]")
         )
     }
 

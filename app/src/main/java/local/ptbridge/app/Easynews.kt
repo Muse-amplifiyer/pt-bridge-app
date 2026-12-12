@@ -25,11 +25,16 @@ import java.util.concurrent.ConcurrentHashMap
  * fetched with the same Basic Auth header.
  *
  * Thumbnails: the response carries a top-level "thumbURL" base;
- * per the reference addon's createThumbnailUrl the preview for an
- * item is {thumbURL}{first 3 chars of hash}/pr-{hash}.jpg/
- * th-{slug}.jpg where hash is field "0" and slug field "10".
- * (That function is dead code upstream, so auth need is unverified;
- * the proxy sends Basic Auth server-side, harmless if public.)
+ * per the reference addons' createThumbnailUrl (Easynews++ and the
+ * original Easynews addon it forked from, which does use it) the
+ * preview for an item is {thumbURL}{first 3 chars of hash}/
+ * pr-{hash}.jpg/th-{slug}.jpg where hash is field "0" and slug
+ * field "10", concatenated directly with no added slash and no
+ * slug encoding. Live test returned upstream 400 for a variant
+ * that normalized the base slash and percent-encoded the slug, so
+ * the proxy tries ordered constructions (reference-exact first)
+ * and remembers which one works. Auth need is unverified; the
+ * proxy sends Basic Auth server-side, harmless if public.
  * When thumbURL is absent, parsing falls back to defensive: any
  * item field whose name hints thumbnail/preview/image/poster and
  * whose value is an http(s) URL. Thumbnail URLs are only ever
@@ -64,7 +69,9 @@ object Easynews {
         val fullres: String,
         val ts: Long,            // post time, epoch seconds (0 if unknown)
         val downloadUrl: String, // no credentials in this URL
-        val thumbnailUrl: String = "" // preview image, proxy-only
+        val thumbnailUrl: String = "", // preview image, proxy-only
+        // Ordered preview constructions for the proxy to try.
+        val thumbnailVariants: List<String> = emptyList()
     ) {
         val filename: String get() = title + ext
     }
@@ -241,25 +248,64 @@ object Easynews {
     }
 
     /**
-     * Constructed preview URL from the top-level thumbURL base
-     * (reference createThumbnailUrl): {base}{hash[0..3]}/pr-{hash}.jpg/
-     * th-{slug}.jpg. Empty when base/hash/slug are missing. The slug
-     * segment is percent-encoded; hash is alphanumeric by shape.
+     * Ordered preview URL constructions from the top-level thumbURL
+     * base. Reference clients concatenate directly:
+     * {thumbURL}{hash[0..3]}/pr-{hash}.jpg/th-{slug}.jpg — thumbURL
+     * may be a prefix the shard completes (e.g. ending in "-"), so
+     * inserting a slash can break it, and the slug is unencoded
+     * there. A slash-normalized, percent-encoded variant returned
+     * upstream 400 live, so try reference-exact first, then the
+     * encoding/slash permutations, then pr-only. The proxy bounds
+     * attempts, caches bytes, and remembers the working variant.
      */
+    internal fun thumbnailVariants(
+        thumbBase: String,
+        hash: String,
+        slug: String
+    ): List<String> {
+        if (thumbBase.isEmpty() || hash.length < 3 || slug.isEmpty()) {
+            return emptyList()
+        }
+        val rawBase = thumbBase.trim()
+        val slashBase = rawBase.trimEnd('/') + "/"
+        val shard = hash.take(3)
+        val enc = NntpConfig.pctEncode(slug)
+        val loose = looseEncode(slug)
+        return listOf(
+            "$rawBase$shard/pr-$hash.jpg/th-$enc.jpg",
+            "$slashBase$shard/pr-$hash.jpg/th-$enc.jpg",
+            "$rawBase$shard/pr-$hash.jpg/th-$loose.jpg",
+            "$slashBase$shard/pr-$hash.jpg/th-$loose.jpg",
+            "$rawBase$shard/pr-$hash.jpg",
+            "$slashBase$shard/pr-$hash.jpg"
+        ).distinct()
+    }
+
+    /** First (reference-exact) construction, or "" when missing. */
     internal fun constructedThumbnail(
         thumbBase: String,
         hash: String,
         slug: String
-    ): String {
-        if (thumbBase.isEmpty() || hash.length < 3 || slug.isEmpty()) {
-            return ""
+    ): String = thumbnailVariants(thumbBase, hash, slug).firstOrNull() ?: ""
+
+    /**
+     * Slug encoding that only escapes characters that cannot travel
+     * raw in a path segment; parentheses, apostrophes, brackets and
+     * similar title punctuation stay literal, as in the reference.
+     */
+    internal fun looseEncode(slug: String): String {
+        val sb = StringBuilder()
+        for (b in slug.toByteArray(Charsets.UTF_8)) {
+            val c = b.toInt() and 0xFF
+            val ch = c.toChar()
+            if (c < 0x21 || c > 0x7E || ch in "\"#%<>\\^`{|}") {
+                sb.append('%')
+                sb.append(c.toString(16).uppercase().padStart(2, '0'))
+            } else {
+                sb.append(ch)
+            }
         }
-        // Exactly one slash between base and shard, whatever the
-        // response's thumbURL ended with (reference concatenation
-        // assumes the base is slash-ready; normalize defensively).
-        val base = thumbBase.trim().trimEnd('/') + "/"
-        return base + hash.take(3) + "/pr-" + hash + ".jpg/th-" +
-            NntpConfig.pctEncode(slug) + ".jpg"
+        return sb.toString()
     }
 
     /** Defensive parse: unknown/missing fields degrade, never crash. */
@@ -300,6 +346,10 @@ object Easynews {
                 val downloadUrl = downUrl + "/" + dlFarm + "/" + dlPort + "/" +
                     NntpConfig.pctEncode(hash + ext) + "/" +
                     NntpConfig.pctEncode(title + ext)
+                val variants = thumbnailVariants(
+                    thumbBase, hash,
+                    file.optString("10").trim().ifEmpty { title }
+                ).ifEmpty { listOf(thumbnailOf(file)).filter { it.isNotEmpty() } }
                 items.add(
                     Item(
                         hash = hash,
@@ -311,10 +361,8 @@ object Easynews {
                         fullres = file.optString("fullres").trim(),
                         ts = file.optLong("ts", 0L),
                         downloadUrl = downloadUrl,
-                        thumbnailUrl = constructedThumbnail(
-                            thumbBase, hash,
-                            file.optString("10").trim().ifEmpty { title }
-                        ).ifEmpty { thumbnailOf(file) }
+                        thumbnailUrl = variants.firstOrNull() ?: "",
+                        thumbnailVariants = variants
                     )
                 )
             }
