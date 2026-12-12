@@ -93,7 +93,14 @@ object Easynews {
         val itemKeys: List<String> = emptyList(),
         // Whether the response carried the top-level thumbURL base
         // (boolean only; the value never leaves the phone).
-        val hasThumbUrl: Boolean = false
+        val hasThumbUrl: Boolean = false,
+        // Masked structural shape of thumbURL (scheme, masked host,
+        // segment lengths, trailing char class) — never the value.
+        val thumbUrlShape: String? = null,
+        // Lengths of the first item's hash (field "0") and slug
+        // (field "10"); lengths only, never the values.
+        val firstHashLength: Int = 0,
+        val firstSlugLength: Int = 0
     )
 
     // normalized query -> (timestamp, items). Download URLs inside carry
@@ -200,7 +207,10 @@ object Easynews {
             hidden = parsed.hidden,
             shapeHint = parsed.shapeHint,
             itemKeys = parsed.itemKeys,
-            hasThumbUrl = parsed.hasThumbUrl
+            hasThumbUrl = parsed.hasThumbUrl,
+            thumbUrlShape = parsed.thumbUrlShape,
+            firstHashLength = parsed.firstHashLength,
+            firstSlugLength = parsed.firstSlugLength
         )
         cache[cacheKey] = System.currentTimeMillis() to outcome
         return outcome
@@ -214,7 +224,10 @@ object Easynews {
         val hidden: Long,
         val shapeHint: String?,
         val itemKeys: List<String> = emptyList(),
-        val hasThumbUrl: Boolean = false
+        val hasThumbUrl: Boolean = false,
+        val thumbUrlShape: String? = null,
+        val firstHashLength: Int = 0,
+        val firstSlugLength: Int = 0
     )
 
     private val THUMB_KEY_HINTS = listOf(
@@ -308,6 +321,99 @@ object Easynews {
         return sb.toString()
     }
 
+    private val GENERIC_HOST_LABELS = setOf(
+        "www", "members", "dl", "download", "downloads", "thumb",
+        "thumbs", "thumbnail", "thumbnails", "images", "img", "cdn",
+        "static", "media", "api"
+    )
+
+    /**
+     * Masked structural shape of the thumbURL base for debug:
+     * scheme, host (first label masked unless it is a generic word
+     * like "members"; IP hosts fully masked), path segments with
+     * alphanumeric runs replaced by <length> markers, query
+     * presence/count, total length, and the trailing character
+     * class (slash/dash/underscore/dot/alnum/other) — the class
+     * decides whether the hash shard completes a prefix. The raw
+     * value, and any account-like label inside it, never appear.
+     */
+    internal fun thumbUrlShape(rawBase: String): String? {
+        val base = rawBase.trim()
+        if (base.isEmpty()) return null
+        val scheme = base.substringBefore("://", "")
+            .lowercase().takeIf { it in setOf("http", "https") }
+            ?: "other"
+        val afterScheme = if (base.contains("://")) {
+            base.substringAfter("://")
+        } else {
+            base
+        }
+        val authority = afterScheme.substringBefore('/')
+            .substringBefore('?').substringBefore('#')
+            .substringAfterLast('@')
+        val hostPort = authority.removePrefix("[").removeSuffix("]")
+        val host = hostPort.substringBefore(':')
+        val portPart = hostPort.substringAfter(':', "")
+        val maskedHost = when {
+            host.isEmpty() -> "<none>"
+            host.all { it.isDigit() || it == '.' } ->
+                host.split('.').joinToString(".") { "<${it.length}>" }
+            else -> host.split('.').mapIndexed { i, label ->
+                if (i == 0 && label.lowercase() !in GENERIC_HOST_LABELS) {
+                    "<label:${label.length}>"
+                } else {
+                    label.lowercase()
+                }
+            }.joinToString(".")
+        }
+        val pathAndQuery = afterScheme.substringAfter(authority, "")
+        val path = pathAndQuery.substringBefore('?').substringBefore('#')
+        val query = pathAndQuery.substringAfter('?', "")
+            .substringBefore('#')
+        fun maskSegment(segment: String): String {
+            val sb = StringBuilder()
+            var i = 0
+            while (i < segment.length) {
+                val c = segment[i]
+                if (c.isLetterOrDigit()) {
+                    var j = i
+                    while (j < segment.length &&
+                        segment[j].isLetterOrDigit()
+                    ) {
+                        j++
+                    }
+                    sb.append('<').append(j - i).append('>')
+                    i = j
+                } else if (c in "-._~") {
+                    sb.append(c)
+                    i++
+                } else {
+                    sb.append("<punct>")
+                    i++
+                }
+            }
+            return sb.toString()
+        }
+        val maskedPath = if (path.isEmpty()) {
+            "<none>"
+        } else {
+            path.split('/').joinToString("/") { maskSegment(it) }
+        }
+        val trailing = when (base.last()) {
+            '/' -> "slash"
+            '-' -> "dash"
+            '_' -> "underscore"
+            '.' -> "dot"
+            else -> if (base.last().isLetterOrDigit()) "alnum" else "other"
+        }
+        return "scheme=$scheme host=$maskedHost" +
+            (if (portPart.isNotEmpty()) " port=<${portPart.length}>" else "") +
+            " path=$maskedPath" +
+            " queryParams=" +
+            (if (query.isEmpty()) 0 else query.split('&').size) +
+            " length=${base.length} trailing=$trailing"
+    }
+
     /** Defensive parse: unknown/missing fields degrade, never crash. */
     internal fun parseResponse(body: String): Parsed {
         val root = JSONObject(body)
@@ -384,6 +490,7 @@ object Easynews {
             while (it.hasNext() && names.size < 40) names.add(it.next())
             names.sorted()
         } ?: emptyList()
+        val firstItem = data?.optJSONObject(0)
         return Parsed(
             items = items,
             rawDataCount = rawCount,
@@ -392,7 +499,10 @@ object Easynews {
             hidden = root.optLong("hidden", -1),
             shapeHint = hint,
             itemKeys = firstItemKeys,
-            hasThumbUrl = thumbBase.isNotEmpty()
+            hasThumbUrl = thumbBase.isNotEmpty(),
+            thumbUrlShape = thumbUrlShape(thumbBase),
+            firstHashLength = firstItem?.optString("0")?.trim()?.length ?: 0,
+            firstSlugLength = firstItem?.optString("10")?.trim()?.length ?: 0
         )
     }
 

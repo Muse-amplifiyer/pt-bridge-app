@@ -66,6 +66,17 @@ object ImageProxy {
     var lastVariantNote: String? = null
         private set
 
+    /**
+     * Per-variant attempt outcomes of the last upstream image fetch
+     * ("v1 auth -> 404", "v1 no-auth -> 404", …) with the source
+     * they belong to, for debug. Statuses only — never URLs.
+     */
+    data class LastAttempts(val sourceId: String, val attempts: List<String>)
+
+    @Volatile
+    var lastAttempts: LastAttempts? = null
+        private set
+
     private fun noteFailure(reason: String) {
         lastFailure = reason
         failCount.incrementAndGet()
@@ -173,21 +184,38 @@ object ImageProxy {
         val order = entry.urls.indices.sortedBy {
             if (it == preferred) 0 else 1
         }
+        val attempts = mutableListOf<String>()
+        fun record(index: Int, auth: Boolean, result: FetchResult) {
+            attempts.add(
+                "v${index + 1} ${if (auth) "auth" else "no-auth"} -> " +
+                    result.statusText
+            )
+        }
         for (index in order) {
             val url = entry.urls[index]
-            fetchUpstream(prefs, entry, url, sendAuth = true)?.let {
+            val first = fetchUpstream(prefs, entry, url, sendAuth = true)
+            record(index, auth = true, first)
+            if (first.image != null) {
+                lastAttempts = LastAttempts(entry.sourceId, attempts.toList())
                 noteVariant(entry, index, auth = true)
-                return it
+                return first.image
             }
             if (entry.authKind == AuthKind.EASYNEWS &&
-                lastFailure?.startsWith("upstream 400") == true
+                first.status == 400
             ) {
-                fetchUpstream(prefs, entry, url, sendAuth = false)?.let {
+                val retry = fetchUpstream(
+                    prefs, entry, url, sendAuth = false
+                )
+                record(index, auth = false, retry)
+                if (retry.image != null) {
+                    lastAttempts =
+                        LastAttempts(entry.sourceId, attempts.toList())
                     noteVariant(entry, index, auth = false)
-                    return it
+                    return retry.image
                 }
             }
         }
+        lastAttempts = LastAttempts(entry.sourceId, attempts.toList())
         return null
     }
 
@@ -199,12 +227,19 @@ object ImageProxy {
         }
     }
 
+    /** One upstream attempt: image on success, else status + reason. */
+    private data class FetchResult(
+        val image: Image?,
+        val status: Int,
+        val statusText: String
+    )
+
     private fun fetchUpstream(
         prefs: Prefs,
         entry: Entry,
         startUrl: String,
         sendAuth: Boolean
-    ): Image? {
+    ): FetchResult {
         var current = startUrl
         // Indexer image URLs sometimes need the API key the search
         // used; add it server-side when the URL is on the indexer's
@@ -256,7 +291,7 @@ object ImageProxy {
                     conn.disconnect()
                     if (location.isNullOrEmpty()) {
                         noteFailure("upstream $status redirect, no location")
-                        return null
+                        return FetchResult(null, status, "$status redirect-no-location")
                     }
                     redirects++
                     current = URL(URL(current), location).toString()
@@ -272,7 +307,7 @@ object ImageProxy {
                                 ""
                             }
                     )
-                    return null
+                    return FetchResult(null, status, status.toString())
                 }
                 val contentType = conn.contentType
                     ?.substringBefore(';')?.trim()?.lowercase()
@@ -280,11 +315,11 @@ object ImageProxy {
                 conn.disconnect()
                 if (bytes == null) {
                     noteFailure("upstream image oversize")
-                    return null
+                    return FetchResult(null, status, "$status oversize")
                 }
                 if (bytes.isEmpty()) {
                     noteFailure("upstream empty body")
-                    return null
+                    return FetchResult(null, status, "$status empty-body")
                 }
                 val sniffed = sniffContentType(bytes)
                 val type = when {
@@ -296,18 +331,22 @@ object ImageProxy {
                         noteFailure(
                             "not an image (${contentType ?: "no content-type"})"
                         )
-                        return null
+                        return FetchResult(
+                            null, status,
+                            "$status not-image(${contentType ?: "none"})"
+                        )
                     }
                 }
-                return Image(bytes, type)
+                return FetchResult(Image(bytes, type), status, status.toString())
             }
             noteFailure("too many redirects")
+            return FetchResult(null, 0, "too-many-redirects")
         } catch (e: Exception) {
             // Upstream image failures are routine; caller falls back
             // to the generated poster. Never log the URL.
             noteFailure("fetch ${e.javaClass.simpleName}")
+            return FetchResult(null, 0, "error:${e.javaClass.simpleName}")
         }
-        return null
     }
 
     private fun readCapped(input: InputStream): ByteArray? {

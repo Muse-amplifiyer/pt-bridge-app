@@ -247,7 +247,16 @@ scheme  login       hostname     port connections
   `bridgeCategory`; the search it runs tests the Search config),
   per-source `latencyMs`, and `lastCatalogDeadlineCutOff`.
   `imageCount`/`relevantImageCount` per source say how many results
-  carried a preview screenshot (counts only, never image URLs). For
+  carried a preview screenshot (counts only, never image URLs).
+  Poster diagnostics in the same output: per indexer, `attrNames`
+  histograms the extended-attribute names the indexer actually
+  returns (names + counts, never values); a `census` section
+  fetches the NZB file lists of the top NZBFinder results (file
+  lists only, paced and cached) and counts loose image files
+  inside them; for Easynews, `thumbUrlShape` shows the masked
+  structure of its thumbnail base (scheme, masked host, segment
+  lengths — never the address) plus per-variant attempt statuses
+  (`imgVariantAttempts`). For
   Easynews it reports HTTP status, `rawCount` vs `parsedCount`,
   `resultsTotal`, the first item's field names (`itemKeys`, names
   only), and a redacted `shapeHint` when a 200 response

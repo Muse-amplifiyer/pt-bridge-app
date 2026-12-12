@@ -46,7 +46,7 @@ import java.util.concurrent.TimeUnit
  */
 object BridgeLogic {
 
-    const val VERSION = "1.4.4"
+    const val VERSION = "1.4.5"
 
     /**
      * Search release id prefix. Must NOT start with another addon's
@@ -81,9 +81,16 @@ object BridgeLogic {
 
     // "indexerId|category|normalized query" -> (timestamp, items).
     // In-memory only; nzbUrls inside contain keys and never leave the phone.
-    private val searchCache = ConcurrentHashMap<String, Pair<Long, List<NzbItem>>>()
+    private val searchCache =
+        ConcurrentHashMap<String, Pair<Long, CachedSearch>>()
     // nzbUrl -> (timestamp, classification). NZBs are immutable.
     private val nzbFileCache = ConcurrentHashMap<String, Pair<Long, NzbResolution>>()
+    // nzbUrl -> (timestamp, census classification JSON). Debug only;
+    // NZBs are immutable, so classifications cache like resolutions.
+    private val censusCache = ConcurrentHashMap<String, Pair<Long, JSONObject>>()
+    private const val CENSUS_MAX_ITEMS = 10
+    private const val CENSUS_BUDGET_MS = 12_000L
+    private const val CENSUS_PACE_MS = 300L
     // indexerId -> epoch ms until which the indexer is skipped (429 seen).
     private val rateLimitedUntil = ConcurrentHashMap<String, Long>()
     // "indexerId|guid" (or enclosure URL) -> item, for stream title/size.
@@ -204,7 +211,16 @@ object BridgeLogic {
         val items: List<NzbItem>,
         val status: Int,
         val error: String?,
-        val rateLimited: Boolean
+        val rateLimited: Boolean,
+        // newznab:attr name histogram from the response (names and
+        // counts only, never values) for debug poster diagnostics.
+        val attrNames: Map<String, Int> = emptyMap()
+    )
+
+    /** Cached search: items plus the attr-name histogram. */
+    private data class CachedSearch(
+        val items: List<NzbItem>,
+        val attrNames: Map<String, Int>
     )
 
     /** Diagnostics for /debug endpoints. Booleans, counts, statuses — no secrets. */
@@ -2529,16 +2545,20 @@ object BridgeLogic {
         fun recordOutcome(text: String) {
             if (updateStatus) recordStatus(indexer.id, text, addon = addon)
         }
-        val cacheKey = indexer.id + "|" + category + "|" + normalizeQuery(query)
+        val cacheKey = indexer.id + "|" + category + "|ext1|" +
+            normalizeQuery(query)
         val cached = searchCache[cacheKey]
         if (cached != null) {
-            val ttl = if (cached.second.isEmpty()) {
+            val ttl = if (cached.second.items.isEmpty()) {
                 EMPTY_SEARCH_CACHE_MS
             } else {
                 SEARCH_CACHE_MS
             }
             if (System.currentTimeMillis() - cached.first < ttl) {
-                return SearchOutcome(cached.second, 200, null, false)
+                return SearchOutcome(
+                    cached.second.items, 200, null, false,
+                    cached.second.attrNames
+                )
             }
         }
         val cooldownUntil = rateLimitedUntil[indexer.id] ?: 0L
@@ -2548,9 +2568,13 @@ object BridgeLogic {
             )
             return SearchOutcome(emptyList(), 429, "rate limited (cooling down)", true)
         }
+        // extended=1 asks for extended attributes (coverurl etc.)
+        // at zero extra API hits; whether any indexer actually
+        // returns preview attrs is what the debug histogram shows.
         val url = indexer.apiUrl.trim().trimEnd('/') +
             "?t=search&q=" + enc(query) +
             (if (category.isNotEmpty()) "&cat=" + enc(category) else "") +
+            "&extended=1" +
             "&apikey=" + enc(indexer.apiKey.trim()) +
             "&limit=" + SEARCH_LIMIT
         val res = httpGet(
@@ -2580,8 +2604,10 @@ object BridgeLogic {
         // Newznab reports errors as HTTP 200 with an <error> element.
         val error = parseNewznabError(res.body)
         val items = parseNewznabXml(res.body)
+        val attrNames = attrNameHistogram(res.body)
         if (error == null) {
-            searchCache[cacheKey] = System.currentTimeMillis() to items
+            searchCache[cacheKey] = System.currentTimeMillis() to
+                CachedSearch(items, attrNames)
         }
         rememberItems(indexer, items)
         recordOutcome(
@@ -2590,7 +2616,7 @@ object BridgeLogic {
                 category = category
             )
         )
-        return SearchOutcome(items, res.status, error, false)
+        return SearchOutcome(items, res.status, error, false, attrNames)
     }
 
     private fun rememberItems(indexer: Indexer, items: List<NzbItem>) {
@@ -2635,6 +2661,10 @@ object BridgeLogic {
         out.put("nntpProviders", JSONArray(nntpProvidersDiag(prefs)))
         val indexersJson = JSONObject()
         val configured = prefs.indexers().filter { it.apiUrl.trim().isNotEmpty() }
+        var censusIndexer: Indexer? =
+            configured.firstOrNull { it.id == "nzbfinder" }
+        var censusRelevant: List<NzbItem> = emptyList()
+        var censusRateLimited = false
         for (indexer in configured) {
             val info = JSONObject()
             info.put("enabled", indexer.searchEnabled || indexer.bridgeEnabled)
@@ -2664,6 +2694,11 @@ object BridgeLogic {
                 val latencyMs =
                     (System.nanoTime() - searchStartedNs) / 1_000_000L
                 val filtered = Relevance.filter(q, outcome.items) { it.title }
+                if (indexer.id == "nzbfinder") {
+                    censusIndexer = indexer
+                    censusRelevant = filtered.kept
+                    censusRateLimited = outcome.rateLimited
+                }
                 // Zero with a category set: probe once without the
                 // category. Results there separate "category doesn't
                 // exist / no matches in it" (e.g. Althub has no
@@ -2722,6 +2757,15 @@ object BridgeLogic {
                     "relevantImageCount",
                     filtered.kept.count { it.imageUrl.isNotEmpty() }
                 )
+                // extended=1 probe: which attr names actually
+                // arrive (names + counts only, never values).
+                info.put("extended", true)
+                val attrJson = JSONObject()
+                for ((name, count) in outcome.attrNames.entries
+                    .sortedByDescending { it.value }) {
+                    attrJson.put(name, count)
+                }
+                info.put("attrNames", attrJson)
                 info.put("relevantCount", filtered.kept.size)
                 info.put("filteredCount", filtered.kept.size)
                 info.put("count", filtered.kept.size)
@@ -2748,6 +2792,10 @@ object BridgeLogic {
             indexersJson.put(indexer.name, info)
         }
         out.put("indexers", indexersJson)
+        out.put(
+            "census",
+            nzbCensus(censusIndexer, censusRelevant, censusRateLimited)
+        )
 
         // Easynews: enabled/credentials booleans + counts, never secrets.
         val easy = JSONObject()
@@ -2799,6 +2847,23 @@ object BridgeLogic {
                 filtered.kept.count { it.thumbnailUrl.isNotEmpty() }
             )
             easy.put("hasThumbUrl", outcome.hasThumbUrl)
+            easy.put(
+                "thumbUrlShape",
+                outcome.thumbUrlShape ?: JSONObject.NULL
+            )
+            easy.put("firstHashLength", outcome.firstHashLength)
+            easy.put("firstSlugLength", outcome.firstSlugLength)
+            val attempts = ImageProxy.lastAttempts
+            easy.put(
+                "imgVariantAttempts",
+                if (attempts != null &&
+                    attempts.sourceId == Easynews.SOURCE_ID
+                ) {
+                    JSONArray(attempts.attempts)
+                } else {
+                    JSONArray()
+                }
+            )
             // Screenshot proxy outcomes (reason only, never URLs).
             easy.put("lastImgError", ImageProxy.lastFailure ?: JSONObject.NULL)
             easy.put("imgOk", ImageProxy.imgOk())
@@ -2852,18 +2917,18 @@ object BridgeLogic {
             return NzbResolution(null, NzbKind.FETCH_FAILED)
         }
         val files = parseNzbFiles(res.body)
-        val totalBytes = files.sumOf { it.third }
+        val totalBytes = files.sumOf { it.bytes }
         var best: NzbFile? = null
         var sawArchive = false
         files.forEachIndexed { i, f ->
-            val name = f.second
+            val name = f.name
             if (ARCHIVE_EXT_RE.containsMatchIn(name)) sawArchive = true
             if (VIDEO_EXT_RE.containsMatchIn(name) &&
                 !SAMPLE_RE.containsMatchIn(name) &&
-                !SAMPLE_RE.containsMatchIn(f.first) &&
-                (best == null || f.third > best!!.size)
+                !SAMPLE_RE.containsMatchIn(f.subject) &&
+                (best == null || f.bytes > best!!.size)
             ) {
-                best = NzbFile(i, name, f.third)
+                best = NzbFile(i, name, f.bytes)
             }
         }
         if (best == null && totalBytes > 0) {
@@ -2871,15 +2936,15 @@ object BridgeLogic {
             // one non-archive, non-sidecar file is essentially the
             // whole release. That file is the video.
             files.forEachIndexed { i, f ->
-                val name = f.second
+                val name = f.name
                 if (!ARCHIVE_EXT_RE.containsMatchIn(name) &&
                     !OTHER_EXT_RE.containsMatchIn(name) &&
                     !SAMPLE_RE.containsMatchIn(name) &&
-                    !SAMPLE_RE.containsMatchIn(f.first) &&
-                    f.third * 5 >= totalBytes * 4 &&
-                    (best == null || f.third > best!!.size)
+                    !SAMPLE_RE.containsMatchIn(f.subject) &&
+                    f.bytes * 5 >= totalBytes * 4 &&
+                    (best == null || f.bytes > best!!.size)
                 ) {
-                    best = NzbFile(i, name, f.third)
+                    best = NzbFile(i, name, f.bytes)
                 }
             }
         }
@@ -2892,15 +2957,25 @@ object BridgeLogic {
         return resolution
     }
 
-    /** Files in the NZB as (subject, name, total segment bytes), in document order. */
-    private fun parseNzbFiles(xml: String): List<Triple<String, String, Long>> {
-        val files = mutableListOf<Triple<String, String, Long>>()
+    /** One file entry in an NZB: subject, derived name, segment totals. */
+    internal data class NzbEntry(
+        val subject: String,
+        val name: String,
+        val bytes: Long,
+        val segments: Int
+    )
+
+    /** Files in the NZB, in document order. */
+    internal fun parseNzbFiles(xml: String): List<NzbEntry> {
+        val files = mutableListOf<NzbEntry>()
         for (m in FILE_RE.findAll(xml)) {
             val subject = unescapeXml(m.groupValues[1])
             val body = m.groupValues[2]
             var bytes = 0L
+            var segments = 0
             for (s in SEG_RE.findAll(body)) {
                 bytes += s.groupValues[1].toLongOrNull() ?: 0L
+                segments++
             }
             val quoted = QUOTED_RE.find(subject)?.groupValues?.get(1)
             val extTok = EXT_TOKEN_RE.find(subject)?.groupValues?.get(1)
@@ -2909,9 +2984,201 @@ object BridgeLogic {
             val name = (quoted ?: extTok ?: dotted
                 ?: subject.split(Regex("\\s+")).firstOrNull() ?: subject)
                 .trim()
-            files.add(Triple(subject, name, bytes))
+            files.add(NzbEntry(subject, name, bytes, segments))
         }
         return files
+    }
+
+    private val LOOSE_IMAGE_EXT_RE = Regex(
+        "\\.(jpg|jpeg|png)$", RegexOption.IGNORE_CASE
+    )
+    private val OTHER_IMAGE_EXT_RE = Regex(
+        "\\.(gif|webp|bmp)$", RegexOption.IGNORE_CASE
+    )
+    private val IMAGE_HINT_RE = Regex(
+        "(screenshot|preview|cover|sample|thumb|poster|\\.(jpg|jpeg|png)\\b)",
+        RegexOption.IGNORE_CASE
+    )
+
+    /**
+     * Classify one NZB's file list for the debug census: loose
+     * image files (count/bytes/segments), other images, archives
+     * (and archives whose names hint they hold images — contents
+     * are not visible from filenames), video presence. Counts and
+     * sizes only; no filenames leave the phone.
+     */
+    internal fun classifyNzbCensus(xml: String): JSONObject {
+        val files = parseNzbFiles(xml)
+        val o = JSONObject()
+        o.put("fileCount", files.size)
+        val loose = files.filter { LOOSE_IMAGE_EXT_RE.containsMatchIn(it.name) }
+        o.put("looseImageCount", loose.size)
+        o.put("looseImageBytes", loose.sumOf { it.bytes })
+        o.put("looseImageSegments", loose.sumOf { it.segments })
+        o.put(
+            "otherImageCount",
+            files.count { OTHER_IMAGE_EXT_RE.containsMatchIn(it.name) }
+        )
+        val archives = files.filter { ARCHIVE_EXT_RE.containsMatchIn(it.name) }
+        o.put("archiveCount", archives.size)
+        o.put(
+            "imageNamedArchiveCount",
+            archives.count {
+                IMAGE_HINT_RE.containsMatchIn(it.name) ||
+                    IMAGE_HINT_RE.containsMatchIn(it.subject)
+            }
+        )
+        val videos = files.filter { VIDEO_EXT_RE.containsMatchIn(it.name) }
+        o.put("videoCount", videos.size)
+        o.put("videoPresent", videos.isNotEmpty())
+        o.put("par2Count", files.count {
+            it.name.endsWith(".par2", ignoreCase = true)
+        })
+        return o
+    }
+
+    /**
+     * Debug census: fetch the NZB file lists of the top relevant
+     * NZBFinder results (file lists only, no article downloads) and
+     * classify loose-image presence, to decide whether extracting
+     * screenshots from NZBs is worth building. Bounded: at most
+     * [CENSUS_MAX_ITEMS] fetches, paced, inside a total budget,
+     * cached 24h per NZB, skipped entirely on rate-limit cooldown.
+     * Per-item rows carry the title index only — no titles, no URLs.
+     */
+    private fun nzbCensus(
+        indexer: Indexer?,
+        relevant: List<NzbItem>,
+        rateLimited: Boolean
+    ): JSONObject {
+        val out = JSONObject()
+        out.put("source", "NZBFinder")
+        out.put("maxItems", CENSUS_MAX_ITEMS)
+        fun skipped(reason: String): JSONObject {
+            out.put("skippedReason", reason)
+            out.put("attempted", 0)
+            out.put("fetched", 0)
+            out.put("items", JSONArray())
+            return out
+        }
+        if (indexer == null) return skipped("NZBFinder not configured")
+        if (indexer.apiKey.trim().isEmpty()) {
+            return skipped("NZBFinder key missing")
+        }
+        val cooldownUntil = rateLimitedUntil[indexer.id] ?: 0L
+        if (rateLimited || System.currentTimeMillis() < cooldownUntil) {
+            return skipped("rate limited (cooling down)")
+        }
+        if (relevant.isEmpty()) {
+            return skipped("no relevant NZBFinder results")
+        }
+        val startedNs = System.nanoTime()
+        val rows = JSONArray()
+        var attempted = 0
+        var fetched = 0
+        var cachedCount = 0
+        var withLoose = 0
+        var looseFiles = 0
+        var looseBytes = 0L
+        var withVideo = 0
+        var withArchive = 0
+        var imageNamedArchives = 0
+        var stoppedReason: String? = null
+        val targets = relevant.take(CENSUS_MAX_ITEMS)
+        for ((index, item) in targets.withIndex()) {
+            val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000L
+            if (elapsedMs >= CENSUS_BUDGET_MS) {
+                stoppedReason = "census time budget reached"
+                break
+            }
+            val row = JSONObject()
+            row.put("index", index)
+            val cached = censusCache[item.nzbUrl]
+            if (cached != null &&
+                System.currentTimeMillis() - cached.first < NZB_FILE_CACHE_MS
+            ) {
+                val copy = JSONObject(cached.second.toString())
+                val keys = copy.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    row.put(k, copy.opt(k))
+                }
+                row.put("cached", true)
+                cachedCount++
+                fetched++
+            } else {
+                if (attempted > 0) {
+                    try {
+                        Thread.sleep(CENSUS_PACE_MS)
+                    } catch (e: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        stoppedReason = "interrupted"
+                        break
+                    }
+                }
+                attempted++
+                val remainingMs = (CENSUS_BUDGET_MS -
+                    (System.nanoTime() - startedNs) / 1_000_000L)
+                    .coerceIn(1_000L, 5_000L).toInt()
+                val res = httpGet(
+                    item.nzbUrl, UA_APP,
+                    "application/xml, text/xml, */*",
+                    connectMs = minOf(2000, remainingMs / 2),
+                    readMs = remainingMs
+                )
+                row.put("fetchStatus", res.status)
+                if (res.error != null) {
+                    // Generic only: exception text can embed hosts.
+                    row.put("fetchError", "fetch failed")
+                } else if (res.status == 429) {
+                    row.put("fetchError", "rate limited (HTTP 429)")
+                    rows.put(row)
+                    stoppedReason = "rate limited (HTTP 429)"
+                    break
+                } else if (res.status in 200..299) {
+                    val classified = classifyNzbCensus(res.body)
+                    if (classified.optInt("fileCount") == 0) {
+                        row.put("fetchError", "not an NZB file list")
+                    } else {
+                        val keys = classified.keys()
+                        while (keys.hasNext()) {
+                            val k = keys.next()
+                            row.put(k, classified.opt(k))
+                        }
+                        censusCache[item.nzbUrl] =
+                            System.currentTimeMillis() to
+                                JSONObject(classified.toString())
+                        fetched++
+                    }
+                } else {
+                    row.put("fetchError", "HTTP ${res.status}")
+                }
+            }
+            if (row.optInt("looseImageCount") > 0) withLoose++
+            looseFiles += row.optInt("looseImageCount")
+            looseBytes += row.optLong("looseImageBytes")
+            if (row.optBoolean("videoPresent")) withVideo++
+            if (row.optInt("archiveCount") > 0) withArchive++
+            imageNamedArchives += row.optInt("imageNamedArchiveCount")
+            rows.put(row)
+        }
+        out.put("skippedReason", JSONObject.NULL)
+        out.put("stoppedReason", stoppedReason ?: JSONObject.NULL)
+        out.put("attempted", attempted)
+        out.put("fetched", fetched)
+        out.put("cachedCount", cachedCount)
+        out.put("withLooseImage", withLoose)
+        out.put("looseImageFiles", looseFiles)
+        out.put("looseImageBytes", looseBytes)
+        out.put("withVideo", withVideo)
+        out.put("withArchive", withArchive)
+        out.put("imageNamedArchives", imageNamedArchives)
+        out.put(
+            "elapsedMs",
+            (System.nanoTime() - startedNs) / 1_000_000L
+        )
+        out.put("items", rows)
+        return out
     }
 
     // ------------------------------------------------------------------
@@ -3222,6 +3489,30 @@ object BridgeLogic {
         return firstNonImage
             ?: ENCLOSURE_RE.find(itemBody)?.groupValues?.get(1)
                 ?.let { unescapeXml(it).trim() }
+    }
+
+    /**
+     * Histogram of newznab:attr names across a search response
+     * (names and counts only, never values), for debug poster
+     * diagnostics: does extended=1 ever yield coverurl/preview?
+     * Names are sanitized to a structural charset; anything else
+     * buckets as "<other>" so a hostile/buggy feed cannot smuggle
+     * arbitrary strings into debug output.
+     */
+    internal fun attrNameHistogram(xml: String): Map<String, Int> {
+        val counts = LinkedHashMap<String, Int>()
+        for (tag in NEWZNAB_ATTR_TAG_RE.findAll(xml)) {
+            val raw = ATTR_NAME_RE.find(tag.value)
+                ?.groupValues?.get(1)?.trim()?.lowercase() ?: continue
+            val name = if (raw.matches(Regex("[a-z0-9_-]{1,40}"))) {
+                raw
+            } else {
+                "<other>"
+            }
+            if (name !in counts && counts.size >= 100) continue
+            counts[name] = (counts[name] ?: 0) + 1
+        }
+        return counts
     }
 
     internal fun parseNewznabXml(xml: String): List<NzbItem> {
