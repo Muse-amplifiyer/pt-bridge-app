@@ -2810,7 +2810,10 @@ object BridgeLogic {
                     .takeIf { it.isNotEmpty() }?.let { return it }
             }
         }
-        return usable(IMG_SRC_RE.find(itemBody)?.groupValues?.get(1))
+        // Description-embedded <img>, often XML-escaped in the feed.
+        return usable(
+            IMG_SRC_RE.find(unescapeXml(itemBody))?.groupValues?.get(1)
+        )
     }
 
     /**
