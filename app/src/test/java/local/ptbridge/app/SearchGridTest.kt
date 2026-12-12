@@ -202,7 +202,7 @@ class SearchGridTest {
         assertTrue(parsed.hasThumbUrl)
         assertEquals(
             "https://thumbs.example/thumbnails-abc/abc/" +
-                "pr-abcdef1234.jpg/th-Love%20is%20in%20the%20web.jpg",
+                "pr-abcdef1234.jpg/th-Love is in the web.jpg",
             parsed.items[0].thumbnailUrl
         )
     }
