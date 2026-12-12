@@ -14,6 +14,10 @@ import kotlin.math.ceil
  *
  *  - Query and title are normalized to term sets: lowercase, split on
  *    non-alphanumerics, quality/format stopwords dropped, numbers kept.
+ *    Terms are Unicode-aware: accented Latin, Cyrillic, CJK etc. all
+ *    count as letters. Long CJK runs (no spaces to split on) are
+ *    chunked into short pieces so a query chunk can substring-match
+ *    inside a release title instead of requiring one huge exact run.
  *  - A query term matches a title if it equals a title token, appears
  *    inside the title with separators removed, or contains / is
  *    contained in a title token — so "lulu chu" matches "LuluChu…" and
@@ -42,14 +46,65 @@ object Relevance {
         "it", "is", "your", "you", "i", "im"
     )
 
-    private val SPLIT_RE = Regex("[^a-z0-9]+")
+    /** CJK scripts write without spaces; each character carries a
+     *  word's worth of meaning, so runs need chunking (below) and
+     *  shorter substring matches are safe. */
+    fun isCjk(c: Char): Boolean {
+        val code = c.code
+        return code in 0x4E00..0x9FFF ||   // CJK Unified Ideographs
+            code in 0x3400..0x4DBF ||      // Extension A
+            code in 0x3040..0x309F ||      // Hiragana
+            code in 0x30A0..0x30FF ||      // Katakana
+            code in 0xAC00..0xD7AF ||      // Hangul syllables
+            code in 0xF900..0xFAFF         // Compatibility ideographs
+    }
 
-    /** Normalized term set for a query or title (order preserved, deduped). */
+    private const val CJK_CHUNK = 4
+
+    /**
+     * Normalized term set for a query or title (order preserved,
+     * deduped). Splits on anything that is not a Unicode letter or
+     * digit; a run mixing CJK and non-CJK is split at the script
+     * boundary, and CJK runs longer than [CJK_CHUNK] are chunked.
+     */
     fun terms(text: String): List<String> {
         val seen = LinkedHashSet<String>()
-        for (token in text.lowercase().split(SPLIT_RE)) {
-            if (token.isNotEmpty() && token !in STOPWORDS) seen.add(token)
+        val run = StringBuilder()
+        var runCjk: Boolean? = null
+
+        fun flush() {
+            if (run.isEmpty()) return
+            val token = run.toString()
+            run.setLength(0)
+            if (runCjk == true && token.length > CJK_CHUNK) {
+                var i = 0
+                while (i < token.length) {
+                    val end = minOf(i + CJK_CHUNK, token.length)
+                    // Avoid a 1-char tail chunk: fold it into the
+                    // previous chunk instead.
+                    val adjusted =
+                        if (token.length - end == 1) token.length else end
+                    val chunk = token.substring(i, adjusted)
+                    if (chunk !in STOPWORDS) seen.add(chunk)
+                    i = adjusted
+                }
+            } else if (token !in STOPWORDS) {
+                seen.add(token)
+            }
+            runCjk = null
         }
+
+        for (c in text.lowercase()) {
+            if (!c.isLetterOrDigit()) {
+                flush()
+                continue
+            }
+            val cjk = isCjk(c)
+            if (runCjk != null && runCjk != cjk) flush()
+            runCjk = cjk
+            run.append(c)
+        }
+        flush()
         return seen.toList()
     }
 
@@ -76,15 +131,19 @@ object Relevance {
     ): Boolean {
         if (term in titleSet) return true
         // Substring of the separator-free title catches concatenated
-        // performer names ("chu" inside "luluchu"). Short terms are
-        // exact-only: "26" must not match inside "2026" or a hash.
-        if (term.length >= 3 && joined.contains(term)) return true
+        // performer names ("chu" inside "luluchu") and CJK chunks
+        // inside a longer run. Short Latin terms are exact-only:
+        // "26" must not match inside "2026" or a hash. Two CJK
+        // characters already carry enough meaning to substring-match.
+        val minSubstring = if (term.any { isCjk(it) }) 2 else 3
+        if (term.length >= minSubstring && joined.contains(term)) return true
         // Term contains a title token ("luluchu" vs tokens lulu/chu when
         // they are not adjacent), or a title token contains the term.
-        // The contained side must be at least 3 chars to avoid noise.
+        // The contained side must be long enough to avoid noise.
         for (token in titleTokens) {
-            if (token.length >= 3 && term.contains(token)) return true
-            if (term.length >= 3 && token.contains(term)) return true
+            val tokenMin = if (token.any { isCjk(it) }) 2 else 3
+            if (token.length >= tokenMin && term.contains(token)) return true
+            if (term.length >= minSubstring && token.contains(term)) return true
         }
         return false
     }

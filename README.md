@@ -48,14 +48,18 @@ but category `6000` is not available on Althub; see below.)
    - **Source addon manifest URL** — the same source addon URL you use
      in NuVio/VyseTV. Only the Bridge addon needs it; Usenet Search
      doesn't.
-   - **Second source addon manifest URL** (optional) — a second source
-     addon's manifest URL. The Bridge then also provides Usenet
-     streams for that addon's items, searched by each item's title.
-     The URL may carry that addon's configuration; it is stored only
-     on this phone and never logged. **After updating to v1.3.0 (or
-     after adding/changing this URL), remove and re-add the Bridge
-     addon in NuVio/VyseTV once** so the client picks up the new item
-     types it now answers for.
+   - **Second source addon manifest URLs** (optional) — a second source
+     addon's manifest URL, or several (one per line) if that addon is
+     split into multiple installs (catalog slices). The Bridge reads
+     what each manifest declares (item types/prefixes) and unions them
+     into its own manifest, so items from every slice route here; it
+     then provides Usenet streams for those items, searched by each
+     item's title. The URLs may carry that addon's configuration; they
+     are stored only on this phone and never logged (debug shows
+     counts only). **After adding/changing these URLs, restart the
+     client or remove and re-add the Bridge addon in NuVio/VyseTV
+     once** so the client refreshes the manifest and picks up the
+     item families it now answers for.
    - **NNTP providers** — your Usenet provider login(s), in fallback
      order (first = primary, use ↑ ↓ to reorder). Needed if you play in
      **NuVio** (it doesn't fall back to its own provider for addon
@@ -105,10 +109,16 @@ without demanding exact title equality (release names never match exactly):
 
 - Query and release title are split into terms; quality/format words
   (`1080p`, `HEVC`, …) and function words (`the`, `with`,
-  `my`, …) are ignored, numbers kept.
+  `my`, …) are ignored, numbers kept. Terms are Unicode-aware, so
+  titles in any script (including CJK, which is chunked into short
+  pieces for matching) search and filter properly instead of
+  producing no query at all.
 - A term matches if it appears in the title, including concatenated
   performer names both ways (`lulu chu` matches `LuluChu…`, `luluchu`
-  matches `Lulu.Chu…`).
+  matches `Lulu.Chu…`). If every Bridge query variant returns
+  nothing at all, a broader second round (concatenated names, first
+  token alone) is tried before giving up; debug marks those queries
+  `round2:`.
 - 1-term search: the term must match. 2 terms: both must match.
   3+ terms: at least 70% must match.
 - One exception, for longer searches only: if a 3+ term search would

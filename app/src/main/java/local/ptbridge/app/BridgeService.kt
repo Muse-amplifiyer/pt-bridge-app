@@ -44,6 +44,10 @@ class BridgeService : Service() {
                 prefs.enabled = true
                 acquireLocks()
                 LogBuffer.add("Server started on port ${prefs.port}")
+                // Learn second-source item families in the
+                // background so the Bridge manifest is complete
+                // before the client next fetches it.
+                BridgeLogic.refreshDeclaredAsync(prefs)
                 updateNotification()
             } else {
                 running = false

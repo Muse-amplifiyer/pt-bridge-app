@@ -273,19 +273,27 @@ class MainActivity : Activity() {
                 "Only the Bridge addon needs it."
         )
 
-        label("Second source addon manifest URL", 18)
+        label("Second source addon manifest URLs", 18)
         secondSourceField = field(
             "https://example.com/…/manifest.json",
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI or
-                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-        )
+                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or
+                InputType.TYPE_TEXT_FLAG_MULTI_LINE
+        ).apply {
+            isSingleLine = false
+            minLines = 3
+            gravity = android.view.Gravity.TOP
+        }
         note(
             "Optional. Paste a second source addon's manifest URL " +
                 "and the Bridge will also provide Usenet streams for " +
-                "its items, searched by each item's title. After " +
-                "adding or changing this, remove and re-add the " +
-                "Bridge addon in NuVio/VyseTV once so it picks up " +
-                "the new item types. The URL stays on this phone."
+                "its items, searched by each item's title. If that " +
+                "addon is split into several manifest URLs (catalog " +
+                "slices), paste them all, one per line — the Bridge " +
+                "reads what each declares so every item family routes " +
+                "here. After adding or changing these, restart the " +
+                "client or remove and re-add the Bridge addon once so " +
+                "it refreshes the manifest. The URLs stay on this phone."
         )
 
         label("NNTP providers (fallback order)", 18)
@@ -1157,9 +1165,9 @@ class MainActivity : Activity() {
     private fun loadSettings() {
         val base = prefs.sourceBase
         sourceField.setText(if (base.isEmpty()) "" else "$base/manifest.json")
-        val secondBase = prefs.secondSourceBase
         secondSourceField.setText(
-            if (secondBase.isEmpty()) "" else "$secondBase/manifest.json"
+            prefs.secondSourceBases()
+                .joinToString("\n") { "$it/manifest.json" }
         )
         easynewsUserField.setText(prefs.easynewsUsername)
         easynewsPassField.setText(prefs.easynewsPassword)
@@ -1173,8 +1181,15 @@ class MainActivity : Activity() {
         saveInlineIndexerFields()
 
         prefs.sourceBase = normalizeSourceBase(sourceField.text.toString())
-        prefs.secondSourceBase =
-            normalizeSourceBase(secondSourceField.text.toString())
+        prefs.saveSecondSourceBases(
+            secondSourceField.text.toString()
+                .split('\n')
+                .map { normalizeSourceBase(it) }
+                .filter { it.isNotEmpty() }
+        )
+        // Learn the declared item families now, so the next Bridge
+        // manifest the client fetches already includes them all.
+        BridgeLogic.refreshDeclaredAsync(prefs)
 
         prefs.easynewsUsername = easynewsUserField.text.toString().trim()
         prefs.easynewsPassword = easynewsPassField.text.toString().trim()

@@ -166,10 +166,37 @@ class Prefs(context: Context) {
         get() = sp.getString(KEY_SOURCE_BASE, "") ?: ""
         set(value) = sp.edit().putString(KEY_SOURCE_BASE, value).apply()
 
-    /** Second source addon base (optional), same shape as [sourceBase]. */
-    var secondSourceBase: String
-        get() = sp.getString(KEY_SECOND_SOURCE_BASE, "") ?: ""
-        set(value) = sp.edit().putString(KEY_SECOND_SOURCE_BASE, value).apply()
+    /**
+     * Second source addon bases (optional), same shape as [sourceBase].
+     * A list because some addons split into many manifest URLs
+     * (catalog slices); the Bridge unions what they declare. Migrates
+     * the old single value to a one-item list.
+     */
+    fun secondSourceBases(): List<String> {
+        val raw = sp.getString(KEY_SECOND_SOURCE_BASES, null)
+        if (raw != null) {
+            try {
+                val arr = JSONArray(raw)
+                val list = mutableListOf<String>()
+                for (i in 0 until arr.length()) {
+                    val v = arr.optString(i).trim()
+                    if (v.isNotEmpty() && v !in list) list.add(v)
+                }
+                return list
+            } catch (e: Exception) {
+                // Corrupt value: fall through to the legacy single value.
+            }
+        }
+        val legacy = (sp.getString(KEY_SECOND_SOURCE_BASE, "") ?: "").trim()
+        return if (legacy.isEmpty()) emptyList() else listOf(legacy)
+    }
+
+    fun saveSecondSourceBases(bases: List<String>) {
+        val clean = bases.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        sp.edit()
+            .putString(KEY_SECOND_SOURCE_BASES, JSONArray(clean).toString())
+            .apply()
+    }
 
     /**
      * Optional NNTP server in Stremio form, e.g. nntps://user:pass@host:563/5.
@@ -375,6 +402,7 @@ class Prefs(context: Context) {
         // value carries over; it is never shown in the UI.
         private const val KEY_SOURCE_BASE = "porntube_base"
         private const val KEY_SECOND_SOURCE_BASE = "second_source_base"
+        private const val KEY_SECOND_SOURCE_BASES = "second_source_bases_json"
         private const val KEY_NNTP = "nntp_server"
         private const val KEY_NNTP_PROVIDERS = "nntp_providers_json"
         private const val KEY_EASYNEWS_USER = "easynews_username"

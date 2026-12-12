@@ -44,10 +44,10 @@ import java.util.concurrent.TimeUnit
  */
 object BridgeLogic {
 
-    const val VERSION = "1.3.1"
+    const val VERSION = "1.3.2"
 
     // Indexers ask for a User-Agent that represents the application.
-    private const val UA_APP = "pt-bridge-app/1.3.1"
+    private const val UA_APP = "pt-bridge-app/1.3.2"
     private const val UA_BROWSER =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -191,6 +191,10 @@ object BridgeLogic {
         var enabledIndexers: Int = 0
         var hasSourceBase: Boolean = false
         var hasSecondSourceBase: Boolean = false
+        // Counts only — configured URLs never appear in debug.
+        var secondSourceUrlCount: Int = 0
+        var declaredTypeCount: Int = 0
+        var declaredPrefixCount: Int = 0
         var routedSource: String? = null
         var hasNntp: Boolean = false
         // Per-provider shape only (name/scheme/host/port/connections,
@@ -222,6 +226,9 @@ object BridgeLogic {
             o.put("enabledIndexers", enabledIndexers)
             o.put("hasSourceBase", hasSourceBase)
             o.put("hasSecondSourceBase", hasSecondSourceBase)
+            o.put("secondSourceUrlCount", secondSourceUrlCount)
+            o.put("declaredTypeCount", declaredTypeCount)
+            o.put("declaredPrefixCount", declaredPrefixCount)
             o.put("routedSource", routedSource ?: JSONObject.NULL)
             o.put("hasNntpServer", hasNntp)
             o.put("nntpProviders", JSONArray(nntpProviders))
@@ -369,7 +376,129 @@ object BridgeLogic {
     // Manifests
     // ------------------------------------------------------------------
 
-    fun manifestJson(): JSONObject {
+    // Static declaration, used as the floor for the dynamic union
+    // below and as the fallback when manifest fetches fail. Second
+    // source live-stream prefixes (sc:/cb:) are excluded: a Usenet
+    // title search for a live item is meaningless quota burn.
+    private val STATIC_TYPES = listOf("movie", "Porn")
+    private val STATIC_PREFIXES = listOf(
+        "pt", "porndb",
+        "jstrm:", "jstrg:", "stash:", "javstash:", "mal:",
+        "un:", "hs:", "hmm-", "mp-", "mprd-", "mptb-", "cx-"
+    )
+    private val LIVE_PREFIXES = setOf("sc:", "cb:")
+
+    data class Declared(val types: List<String>, val prefixes: List<String>)
+
+    // Union of what the configured second-source manifests declare,
+    // cached against the exact URL list it was built from. Some
+    // addons split into many manifest URLs (catalog slices) whose
+    // item families differ per slice; a static declaration misses
+    // the families the public default manifest doesn't list, and
+    // the client then never asks the Bridge for those items.
+    @Volatile
+    private var declaredCache: Triple<List<String>, Long, Declared>? = null
+    private val declaredLock = Any()
+    private const val DECLARED_TTL_MS = 6L * 60L * 60L * 1000L
+
+    fun declared(prefs: Prefs): Declared {
+        val bases = prefs.secondSourceBases()
+        val cached = declaredCache
+        if (cached != null && cached.first == bases &&
+            System.currentTimeMillis() - cached.second < DECLARED_TTL_MS
+        ) {
+            return cached.third
+        }
+        // Stale, missing, or the URL list changed: refresh now
+        // (parallel, bounded) so the manifest the client is about
+        // to cache already includes every configured family.
+        return refreshDeclared(prefs)
+    }
+
+    /** Fetch + union second-source declarations. Failures tolerated:
+     *  a manifest that doesn't answer contributes nothing, and the
+     *  static floor always remains. URLs are never logged. */
+    fun refreshDeclared(prefs: Prefs): Declared {
+        val bases = prefs.secondSourceBases()
+        synchronized(declaredLock) {
+            val cached = declaredCache
+            if (cached != null && cached.first == bases &&
+                System.currentTimeMillis() - cached.second < DECLARED_TTL_MS
+            ) {
+                return cached.third
+            }
+            val types = LinkedHashSet(STATIC_TYPES)
+            val prefixes = LinkedHashSet(STATIC_PREFIXES)
+            if (bases.isNotEmpty()) {
+                val futures = bases.map { base ->
+                    ioPool.submit(object : Callable<Declared?> {
+                        override fun call(): Declared? {
+                            val res = httpGet(
+                                base.trimEnd('/') + "/manifest.json",
+                                UA_BROWSER, "application/json",
+                                connectMs = 4000, readMs = 8000
+                            )
+                            if (res.error != null || res.status !in 200..299) {
+                                return null
+                            }
+                            return try {
+                                val m = JSONObject(res.body)
+                                fun strings(key: String): List<String> {
+                                    val arr = m.optJSONArray(key)
+                                        ?: return emptyList()
+                                    return (0 until arr.length())
+                                        .map { arr.optString(it).trim() }
+                                        .filter { it.isNotEmpty() }
+                                }
+                                Declared(strings("types"), strings("idPrefixes"))
+                            } catch (e: Exception) {
+                                null
+                            }
+                        }
+                    })
+                }
+                var answered = 0
+                futures.forEach { f ->
+                    val d = try {
+                        f.get(20, TimeUnit.SECONDS)
+                    } catch (e: Exception) {
+                        null
+                    }
+                    if (d != null) {
+                        answered++
+                        types.addAll(d.types)
+                        prefixes.addAll(
+                            d.prefixes.filter {
+                                it.lowercase() !in LIVE_PREFIXES
+                            }
+                        )
+                    }
+                }
+                LogBuffer.add(
+                    "second-source manifests: $answered/${bases.size} " +
+                        "answered; declaring ${types.size} types, " +
+                        "${prefixes.size} prefixes"
+                )
+            }
+            val union = Declared(types.toList(), prefixes.toList())
+            declaredCache = Triple(bases, System.currentTimeMillis(), union)
+            return union
+        }
+    }
+
+    /** Refresh declarations off the caller's thread (save/startup). */
+    fun refreshDeclaredAsync(prefs: Prefs) {
+        ioPool.submit(object : Callable<Unit> {
+            override fun call() {
+                // Force past the TTL check by clearing only when the
+                // URL list changed; refreshDeclared handles both.
+                refreshDeclared(prefs)
+            }
+        })
+    }
+
+    fun manifestJson(prefs: Prefs): JSONObject {
+        val declared = declared(prefs)
         val o = JSONObject()
         o.put("id", "local.ptbridge")
         o.put("version", VERSION)
@@ -381,20 +510,8 @@ object BridgeLogic {
                 "manifest URLs in the PT Bridge app."
         )
         o.put("resources", JSONArray(listOf("stream")))
-        o.put("types", JSONArray(listOf("movie", "Porn")))
-        // First source prefixes plus second source prefixes, minus
-        // its live-stream prefixes (sc:/cb:): a Usenet title search
-        // for a live item is meaningless quota burn.
-        o.put(
-            "idPrefixes",
-            JSONArray(
-                listOf(
-                    "pt", "porndb",
-                    "jstrm:", "jstrg:", "stash:", "javstash:", "mal:",
-                    "un:", "hs:", "hmm-", "mp-", "mprd-", "mptb-", "cx-"
-                )
-            )
-        )
+        o.put("types", JSONArray(declared.types))
+        o.put("idPrefixes", JSONArray(declared.prefixes))
         o.put("catalogs", JSONArray())
         val hints = JSONObject()
         hints.put("configurable", false)
@@ -441,26 +558,18 @@ object BridgeLogic {
     // PT Bridge addon: source item -> NZB streams (all indexers)
     // ------------------------------------------------------------------
 
-    // Item-id prefixes per source addon. "porndb:" can come from
-    // either source, so routing is by request type first (movie ->
-    // first source, Porn -> second source) with the other source as
-    // fallback when its prefixes also match the id.
-    private val FIRST_SOURCE_PREFIXES = listOf("pt:", "porndb:")
-    private val SECOND_SOURCE_PREFIXES = listOf(
-        "jstrm:", "jstrg:", "porndb:", "stash:", "javstash:", "mal:",
-        "un:", "hs:", "hmm-", "mp-", "mprd-", "mptb-", "cx-"
-    )
+    // Routing is by id shape + request type (see handleStream);
+    // declared types/prefixes for the manifest come from the
+    // configured second-source manifests (see declared()).
 
     private data class SourceAddon(
         val index: Int,          // 1 = source, 2 = second source
         val label: String,       // neutral, for debug notes
-        val base: String,
-        val metaType: String,    // type segment for its meta endpoint
-        val prefixes: List<String>
-    ) {
-        fun matches(id: String): Boolean =
-            prefixes.any { id.startsWith(it, ignoreCase = true) }
-    }
+        // Configured bases (everything before /manifest.json). The
+        // second source may have many (split catalog installs);
+        // meta lookup tries them in order.
+        val bases: List<String>
+    )
 
     /**
      * Fetch an item's title from a source addon's meta endpoint
@@ -469,17 +578,19 @@ object BridgeLogic {
      */
     private fun fetchSourceTitle(
         source: SourceAddon,
+        base: String,
+        metaType: String,
         id: String,
         diag: Diag?
     ): String? {
-        val cacheKey = "${source.index}|$id"
+        val cacheKey = "${source.index}|${base.hashCode()}|$id"
         val cached = metaTitleCache[cacheKey]
         if (cached != null &&
             System.currentTimeMillis() - cached.first < META_TITLE_CACHE_MS
         ) {
             return cached.second
         }
-        val metaUrl = source.base + "/meta/" + source.metaType + "/" +
+        val metaUrl = base + "/meta/" + metaType + "/" +
             enc(id) + ".json"
         val metaRes = httpGet(metaUrl, UA_BROWSER, null)
         if (metaRes.error != null) {
@@ -569,38 +680,40 @@ object BridgeLogic {
             return body
         }
         val empty = JSONObject().put("streams", JSONArray())
+        val firstBase = prefs.sourceBase.trim().trimEnd('/')
         val first = SourceAddon(
             1, "Source addon",
-            prefs.sourceBase.trim().trimEnd('/'), "movie",
-            FIRST_SOURCE_PREFIXES
+            if (firstBase.isEmpty()) emptyList() else listOf(firstBase)
         )
         val second = SourceAddon(
             2, "Second source addon",
-            prefs.secondSourceBase.trim().trimEnd('/'), "Porn",
-            SECOND_SOURCE_PREFIXES
+            prefs.secondSourceBases().map { it.trim().trimEnd('/') }
+                .filter { it.isNotEmpty() }
         )
-        // Type-based routing: the type the client asked for decides
-        // which source is tried first; the other source is a fallback
-        // only when the id also matches its prefixes (porndb:).
-        val ordered = if (type.equals("Porn", ignoreCase = true)) {
-            listOf(second, first)
-        } else {
-            listOf(first, second)
-        }
-        val candidates = ordered.filter { it.matches(id) }
+        // Routing: first-source ids (pt:, and porndb: asked as movie)
+        // go to the first source; everything else goes to the second
+        // source, whose declared families come from its configured
+        // manifests (see declared()). The other source remains a
+        // meta fallback for porndb: overlap.
+        val firstRouted = id.startsWith("pt:", ignoreCase = true) ||
+            (id.startsWith("porndb:", ignoreCase = true) &&
+                type.equals("movie", ignoreCase = true))
+        val ordered = if (firstRouted) listOf(first, second)
+            else listOf(second, first)
         val servers = nntpServersList(prefs)
         val indexers = prefs.bridgeIndexers()
         diag.hasNzbFinderKey =
             prefs.indexers().any { it.id == "nzbfinder" && it.apiKey.trim().isNotEmpty() }
         diag.enabledIndexers = indexers.size
-        diag.hasSourceBase = first.base.isNotEmpty()
-        diag.hasSecondSourceBase = second.base.isNotEmpty()
+        diag.hasSourceBase = first.bases.isNotEmpty()
+        diag.hasSecondSourceBase = second.bases.isNotEmpty()
+        diag.secondSourceUrlCount = second.bases.size
+        val declaredNow = declaredCache?.third
+        diag.declaredTypeCount = declaredNow?.types?.size ?: STATIC_TYPES.size
+        diag.declaredPrefixCount =
+            declaredNow?.prefixes?.size ?: STATIC_PREFIXES.size
         diag.hasNntp = servers.isNotEmpty()
         diag.nntpProviders = nntpProvidersDiag(prefs)
-        if (candidates.isEmpty()) {
-            diag.notes.add("id matches no source addon prefix")
-            return finish(empty, "no matching source")
-        }
         if (indexers.isEmpty()) {
             diag.notes.add("No PT Bridge-enabled indexer with an API key in the app")
             return finish(empty, "no indexer enabled")
@@ -609,31 +722,53 @@ object BridgeLogic {
         // 1. Title to search Usenet for (a release filename or a
         //    scene-style title; cleanTitle handles both). An embedded
         //    title in the id itself wins — no meta lookup needed.
-        //    Otherwise source meta: routed source first, then the
-        //    fallback source if the id matches it too.
+        //    Otherwise source meta: routed source first (every
+        //    configured base in order), then the fallback source.
         var releaseName: String? = null
         val embedded = embeddedTitle(id)
         if (embedded != null) {
             releaseName = embedded
             diag.titleSource = "embedded"
             diag.routedSource =
-                if (candidates.first().index == 1) "source" else "second-source"
+                if (ordered.first().index == 1) "source" else "second-source"
             diag.notes.add("title taken from the item id itself; no meta lookup needed")
         } else {
-            if (candidates.all { it.base.isEmpty() }) {
+            if (ordered.all { it.bases.isEmpty() }) {
                 diag.notes.add(
-                    candidates.first().label + " URL not set in the app"
+                    ordered.first().label + " URL not set in the app"
                 )
                 return finish(empty, "source URL not set")
             }
-            for (source in candidates) {
-                if (source.base.isEmpty()) continue
-                releaseName = fetchSourceTitle(source, id, diag)
-                if (releaseName != null) {
-                    diag.titleSource = "meta"
-                    diag.routedSource =
-                        if (source.index == 1) "source" else "second-source"
-                    break
+            for (source in ordered) {
+                if (releaseName != null) break
+                // Meta type: the type the client asked for, with the
+                // source's home type as a second attempt (porndb:
+                // asked as movie may live under the other type).
+                val metaTypes = LinkedHashSet<String>()
+                if (source.index == 1) {
+                    metaTypes.add("movie")
+                    if (!type.equals("movie", ignoreCase = true)) {
+                        metaTypes.add(type)
+                    }
+                } else {
+                    metaTypes.add(type)
+                    if (!type.equals("Porn", ignoreCase = true)) {
+                        metaTypes.add("Porn")
+                    }
+                }
+                for (metaType in metaTypes) {
+                    if (releaseName != null) break
+                    for (base in source.bases) {
+                        releaseName =
+                            fetchSourceTitle(source, base, metaType, id, diag)
+                        if (releaseName != null) {
+                            diag.titleSource = "meta"
+                            diag.routedSource =
+                                if (source.index == 1) "source"
+                                else "second-source"
+                            break
+                        }
+                    }
                 }
             }
         }
@@ -645,18 +780,33 @@ object BridgeLogic {
         //    Each indexer tries them in order, stops at first hits, then a
         //    studio-only fallback kept only if items match the scene title.
         val queries = cleanTitle(releaseName)
-        diag?.queries = queries
+        diag.queries = queries
+        if (queries.isEmpty()) {
+            // cleanTitle falls back to the raw title, so this only
+            // happens for a title with no searchable characters at
+            // all. Say so honestly instead of "no indexer hits" for
+            // a search that never ran.
+            diag.notes.add(
+                "title had no searchable terms; no indexer search was sent"
+            )
+            return finish(empty, "no searchable terms in title")
+        }
         val studio = queries.firstOrNull()?.split(' ')?.firstOrNull() ?: ""
         val titleTailWords = queries.lastOrNull()?.split(' ')?.filter { it.isNotEmpty() }
             ?: emptyList()
         val mustWords = LinkedHashSet<String>()
         if (studio.isNotEmpty()) mustWords.add(studio.lowercase())
         for (w in titleTailWords) mustWords.add(w.lowercase())
-        mustWords.removeAll { it.length < 2 }
+        mustWords.removeAll { it.length < 2 && it.none { c -> Relevance.isCjk(c) } }
 
         fun scoreItem(title: String): Int {
-            val norm = " " + title.lowercase().replace(Regex("[^a-z0-9]+"), " ") + " "
-            return mustWords.count { w -> norm.contains(" $w ") }
+            val titleTerms = Relevance.terms(title).toHashSet()
+            val joined = titleTerms.joinToString("")
+            return mustWords.count { w ->
+                w in titleTerms || (w.length >= 3 && joined.contains(w)) ||
+                    (w.length >= 2 && w.any { Relevance.isCjk(it) } &&
+                        joined.contains(w))
+            }
         }
 
         val allQueries = queries.toMutableList()
@@ -681,103 +831,148 @@ object BridgeLogic {
             val fallbackUsed: Boolean
         )
 
-        val futures = indexers.map { indexer ->
-            ioPool.submit(object : Callable<IndexerRun> {
-                override fun call(): IndexerRun {
-                    val info = JSONObject()
-                    val perQuery = JSONObject()
-                    var error: String? = null
-                    var rateLimited = false
-                    var fallbackUsed = false
-                    var foundCount = 0
-                    var droppedCount = 0
-                    val droppedTitles = mutableListOf<String>()
-                    val seen = HashSet<String>()
-                    var found: List<NzbItem> = emptyList()
-                    for (q in allQueries) {
-                        val outcome = searchIndexer(
-                            indexer, q,
-                            category = indexer.bridgeCategory,
-                            addon = "bridge"
-                        )
-                        if (outcome.error != null && error == null) error = outcome.error
-                        if (outcome.rateLimited) rateLimited = true
-                        val rawItems = outcome.items.filter { seen.add(it.nzbUrl) }
-                        foundCount += rawItems.size
-                        val required = Relevance.requiredMatches(relevanceTerms.size)
-                        val scoredItems = rawItems.map {
-                            it to Relevance.matchedCount(relevanceTerms, it.title)
-                        }
-                        var keptItems = scoredItems
-                            .filter { it.second >= required }
-                            .map { it.first }
-                        var usedFallback = false
-                        if (keptItems.isEmpty() && relevanceTerms.size >= 3 &&
-                            rawItems.isNotEmpty()
-                        ) {
-                            val fallbackRequired =
-                                kotlin.math.ceil(0.5 * relevanceTerms.size).toInt()
-                            keptItems = scoredItems
-                                .filter { it.second >= fallbackRequired }
-                                .sortedByDescending { it.second }
-                                .take(20)
-                                .map { it.first }
-                            usedFallback = keptItems.isNotEmpty()
-                        }
-                        if (usedFallback) fallbackUsed = true
-                        val keptSet = keptItems.toHashSet()
-                        for (item in rawItems) {
-                            if (item !in keptSet) {
-                                droppedCount++
-                                if (droppedTitles.size < 3) droppedTitles.add(item.title)
-                            }
-                        }
-                        var items: List<NzbItem> = keptItems
-                        perQuery.put(q, items.size)
-                        if (q == studio) {
-                            items = items.filter { scoreItem(it.title) >= 2 }
-                        }
-                        if (items.isNotEmpty()) {
-                            found = items
-                            break
-                        }
-                        if (outcome.rateLimited) break
-                    }
-                    info.put("perQuery", perQuery)
-                    info.put("rawFound", foundCount)
-                    info.put("droppedByRelevance", droppedCount)
-                    info.put("droppedTitles", JSONArray(droppedTitles))
-                    info.put("error", error ?: JSONObject.NULL)
-                    info.put("bridgeCategory", indexer.bridgeCategory)
-                    info.put("relevanceFallback", fallbackUsed)
-                    val scored = found
-                        .map { Scored(indexer, it, scoreItem(it.title)) }
-                        .sortedWith(
-                            compareByDescending<Scored> { it.score }
-                                .thenByDescending { it.item.size }
-                        )
-                        .take(MAX_PER_INDEXER)
-                    info.put("streams", scored.size)
-                    return IndexerRun(
-                        indexer, scored, info, foundCount, found.size,
-                        error, rateLimited, fallbackUsed
+        // Per-indexer run state, accumulated across the primary round
+        // and (only when every primary query returned raw zero
+        // everywhere) a broader second round.
+        class RunState(val indexer: Indexer) {
+            val perQuery = JSONObject()
+            var error: String? = null
+            var rateLimited = false
+            var fallbackUsed = false
+            var foundCount = 0
+            var droppedCount = 0
+            val droppedTitles = mutableListOf<String>()
+            val seen = HashSet<String>()
+            var found: List<NzbItem> = emptyList()
+
+            fun toRun(): IndexerRun {
+                val info = JSONObject()
+                info.put("perQuery", perQuery)
+                info.put("rawFound", foundCount)
+                info.put("droppedByRelevance", droppedCount)
+                info.put("droppedTitles", JSONArray(droppedTitles))
+                info.put("error", error ?: JSONObject.NULL)
+                info.put("bridgeCategory", indexer.bridgeCategory)
+                info.put("relevanceFallback", fallbackUsed)
+                val scored = found
+                    .map { Scored(indexer, it, scoreItem(it.title)) }
+                    .sortedWith(
+                        compareByDescending<Scored> { it.score }
+                            .thenByDescending { it.item.size }
                     )
-                }
-            })
-        }
-        val runs = futures.map { f ->
-            try {
-                f.get(60, TimeUnit.SECONDS)
-            } catch (e: Exception) {
-                null
+                    .take(MAX_PER_INDEXER)
+                info.put("streams", scored.size)
+                return IndexerRun(
+                    indexer, scored, info, foundCount, found.size,
+                    error, rateLimited, fallbackUsed
+                )
             }
         }
+
+        fun runRound(
+            states: List<RunState>,
+            roundQueries: List<String>,
+            round: Int
+        ) {
+            val futures = states.map { state ->
+                ioPool.submit(object : Callable<Unit> {
+                    override fun call() {
+                        val indexer = state.indexer
+                        if (state.found.isNotEmpty() || state.rateLimited) return
+                        for (q in roundQueries) {
+                            val outcome = searchIndexer(
+                                indexer, q,
+                                category = indexer.bridgeCategory,
+                                addon = "bridge"
+                            )
+                            if (outcome.error != null && state.error == null) {
+                                state.error = outcome.error
+                            }
+                            if (outcome.rateLimited) state.rateLimited = true
+                            val rawItems =
+                                outcome.items.filter { state.seen.add(it.nzbUrl) }
+                            state.foundCount += rawItems.size
+                            val required =
+                                Relevance.requiredMatches(relevanceTerms.size)
+                            val scoredItems = rawItems.map {
+                                it to Relevance.matchedCount(relevanceTerms, it.title)
+                            }
+                            var keptItems = scoredItems
+                                .filter { it.second >= required }
+                                .map { it.first }
+                            var usedFallback = false
+                            if (keptItems.isEmpty() && relevanceTerms.size >= 3 &&
+                                rawItems.isNotEmpty()
+                            ) {
+                                val fallbackRequired =
+                                    kotlin.math.ceil(0.5 * relevanceTerms.size).toInt()
+                                keptItems = scoredItems
+                                    .filter { it.second >= fallbackRequired }
+                                    .sortedByDescending { it.second }
+                                    .take(20)
+                                    .map { it.first }
+                                usedFallback = keptItems.isNotEmpty()
+                            }
+                            if (usedFallback) state.fallbackUsed = true
+                            val keptSet = keptItems.toHashSet()
+                            for (item in rawItems) {
+                                if (item !in keptSet) {
+                                    state.droppedCount++
+                                    if (state.droppedTitles.size < 3) {
+                                        state.droppedTitles.add(item.title)
+                                    }
+                                }
+                            }
+                            var items: List<NzbItem> = keptItems
+                            val perQueryKey =
+                                if (round > 1) "round$round: $q" else q
+                            state.perQuery.put(perQueryKey, items.size)
+                            if (q == studio) {
+                                items = items.filter { scoreItem(it.title) >= 2 }
+                            }
+                            if (items.isNotEmpty()) {
+                                state.found = items
+                                break
+                            }
+                            if (outcome.rateLimited) break
+                        }
+                    }
+                })
+            }
+            futures.forEach { f ->
+                try {
+                    f.get(60, TimeUnit.SECONDS)
+                } catch (e: Exception) {
+                    // State keeps whatever completed; error surfaces
+                    // via counts/reason below.
+                }
+            }
+        }
+
+        val states = indexers.map { RunState(it) }
+        runRound(states, allQueries, round = 1)
+        if (states.sumOf { it.foundCount } == 0) {
+            // Nothing raw came back anywhere: try broader variants
+            // (concatenated names, first token alone) before giving
+            // up. Capped at 3 extra queries per indexer by
+            // broaderQueries; cache and cooldowns still apply inside
+            // searchIndexer.
+            val broader = broaderQueries(releaseName, allQueries)
+            if (broader.isNotEmpty()) {
+                diag.queries = queries + broader.map { "round2: $it" }
+                diag.notes.add(
+                    "primary queries returned nothing; tried broader " +
+                        "second-round queries"
+                )
+                runRound(states, broader, round = 2)
+            }
+        }
+        val runs = states.map { it.toRun() }
 
         val merged = mutableListOf<Scored>()
         val seenMerged = HashSet<String>()
         for (run in runs) {
-            if (run == null) continue
-            diag?.perIndexer?.put(run.indexer.name, run.info)
+            diag.perIndexer.put(run.indexer.name, run.info)
             recordStatus(
                 run.indexer.id,
                 outcomeStatus(
@@ -788,7 +983,7 @@ object BridgeLogic {
                 ),
                 addon = "bridge"
             )
-            if (diag != null) diag.itemsFound += run.itemsFound
+            diag.itemsFound += run.itemsFound
             for (s in run.scored) {
                 val key = s.indexer.id + "|" +
                     s.item.guid.ifEmpty { s.item.nzbUrl }
@@ -858,7 +1053,7 @@ object BridgeLogic {
                     "back and were filtered out — see droppedTitles)"
             )
         }
-        val anyIndexerError = runs.any { it?.error != null }
+        val anyIndexerError = runs.any { it.error != null }
         return finish(
             JSONObject().put("streams", streams),
             when {
@@ -1851,13 +2046,21 @@ object BridgeLogic {
     private val DATE_PART = Regex("^\\d{2}$")
     private val FULL_DATE = Regex("^\\d{4}[-.]\\d{2}[-.]\\d{2}$")
 
-    fun cleanTitle(releaseName: String): List<String> {
-        // "Studio.26.11.27.First.Last.And.Other.Name.Scene.Title.1080p.HEVC.x265.PRT"
-        var tokens = releaseName.replace('_', '.')
-            .split('.')
+    /**
+     * Title tokens for query building. Release filenames are
+     * dot/underscore separated; scene and forum titles use spaces and
+     * commas (including CJK punctuation). Hyphens stay inside tokens
+     * so codes like "ABC-123" survive as one token. Quality/date
+     * tokens are stripped by [cleanTitle], not here.
+     */
+    fun titleTokens(releaseName: String): List<String> =
+        releaseName.split(Regex("[._\\s,，、;；:：|/\\\\]+"))
             .map { it.trim() }
             .filter { it.isNotEmpty() }
-            .toMutableList()
+
+    fun cleanTitle(releaseName: String): List<String> {
+        // "Studio.26.11.27.First.Last.And.Other.Name.Scene.Title.1080p.HEVC.x265.PRT"
+        var tokens = titleTokens(releaseName).toMutableList()
         while (tokens.isNotEmpty() && TRAILING_JUNK.matches(tokens.last())) {
             tokens.removeAt(tokens.lastIndex)
         }
@@ -1884,9 +2087,77 @@ object BridgeLogic {
             titleTail.joinToString(" ")
         )
         val seen = HashSet<String>()
-        return queries
+        val cleaned = queries
             .map { it.replace(Regex("\\s+"), " ").trim() }
-            .filter { it.isNotEmpty() && it.split(' ').size >= 2 && seen.add(it) }
+            // A lone token is a usable query when it is distinctive
+            // (a code like ABC-123, a long CJK segment); a lone short
+            // Latin word is not.
+            .filter {
+                it.isNotEmpty() && seen.add(it) &&
+                    (it.split(' ').size >= 2 || it.length >= 4 ||
+                        it.any { c -> Relevance.isCjk(c) })
+            }
+        if (cleaned.isNotEmpty()) return cleaned
+        // Never silently search for nothing: a non-empty title always
+        // yields at least the raw title (length-capped) and, when it
+        // has segments, its first segment.
+        val raw = releaseName.replace(Regex("\\s+"), " ").trim()
+        if (raw.isEmpty()) return emptyList()
+        val fallback = mutableListOf(raw.take(120))
+        val firstSegment = titleTokens(raw).firstOrNull()
+        if (!firstSegment.isNullOrEmpty() && firstSegment != fallback.first()) {
+            fallback.add(firstSegment.take(120))
+        }
+        return fallback
+    }
+
+    /**
+     * Broader second-round variants for when every primary query
+     * returned raw zero: first token alone when distinctive (a long
+     * CJK segment, a studio), concatenated tail tokens (performer
+     * names are often concatenated in release titles, which defeats
+     * word-by-word indexer search), studio + concatenated tail, and
+     * the concatenated rest. Deduped against [primary], capped at 3
+     * to bound extra API calls.
+     */
+    fun broaderQueries(releaseName: String, primary: List<String>): List<String> {
+        var tokens = titleTokens(releaseName)
+        while (tokens.isNotEmpty() && TRAILING_JUNK.matches(tokens.last())) {
+            tokens = tokens.dropLast(1)
+        }
+        tokens = tokens.filter { !FULL_DATE.matches(it) }
+        // Drop a YY.MM.DD triple so it cannot pollute concatenations.
+        val dateIdx = (0 until tokens.size - 2).firstOrNull { idx ->
+            DATE_PART.matches(tokens[idx]) &&
+                DATE_PART.matches(tokens[idx + 1]) &&
+                DATE_PART.matches(tokens[idx + 2])
+        }
+        if (dateIdx != null) {
+            tokens = tokens.filterIndexed { idx, _ -> idx !in dateIdx..dateIdx + 2 }
+        }
+        if (tokens.isEmpty()) return emptyList()
+        val studio = tokens.first()
+        val rest = tokens.drop(1).filter { !it.equals("and", ignoreCase = true) }
+        val tail = rest.takeLast(3)
+        val candidates = mutableListOf<String>()
+        if (studio.length >= 4 || studio.any { Relevance.isCjk(it) }) {
+            candidates.add(studio)
+        }
+        if (tail.size >= 2) candidates.add(tail.joinToString(""))
+        if (tail.size >= 2) {
+            candidates.add(studio + " " + tail.takeLast(2).joinToString(""))
+        }
+        if (rest.size >= 2) candidates.add(rest.joinToString("").take(80))
+        if (tokens.size >= 3) candidates.add(tokens.take(3).joinToString(" "))
+        val primarySet = primary.map { it.lowercase() }.toHashSet()
+        val seen = HashSet<String>()
+        return candidates
+            .map { it.replace(Regex("\\s+"), " ").trim() }
+            .filter {
+                it.length >= 3 && it.lowercase() !in primarySet &&
+                    seen.add(it.lowercase())
+            }
+            .take(3)
     }
 
     private val ITEM_RE = Regex(

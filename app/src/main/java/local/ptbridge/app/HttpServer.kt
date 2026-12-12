@@ -175,12 +175,12 @@ class HttpServer(
                 LogBuffer.add("manifest.json -> 200")
                 respond(
                     socket, 200, "application/json",
-                    BridgeLogic.manifestJson().toString(), headOnly
+                    BridgeLogic.manifestJson(prefs).toString(), headOnly
                 )
             }
 
             rest.size == 3 && rest[0] == "stream" &&
-                (rest[1] == "movie" || rest[1] == "Porn") &&
+                rest[1].isNotEmpty() &&
                 rest[2].endsWith(".json") -> {
                 val id = Uri.decode(rest[2].removeSuffix(".json"))
                 val diag = BridgeLogic.Diag(id)
@@ -211,7 +211,8 @@ class HttpServer(
             }
 
             rest.size == 3 && rest[0] == "debug" &&
-                (rest[1] == "movie" || rest[1] == "Porn") &&
+                rest[1].isNotEmpty() && rest[1] != "search" &&
+                rest[1] != "last.json" &&
                 rest[2].endsWith(".json") -> {
                 val id = Uri.decode(rest[2].removeSuffix(".json"))
                 val diag = BridgeLogic.Diag(id)
