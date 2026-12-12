@@ -26,9 +26,11 @@ import java.util.concurrent.TimeUnit
  *
  * 2. Usenet Search (/{token}/search/manifest.json) — standalone search:
  *    the client's search bar queries a search catalog here, every enabled
- *    indexer is searched, and results come back as ONE series item per
- *    indexer whose "episodes" are that indexer's releases. Tapping a
- *    release requests its stream: the exact NZB, fileIdx resolved.
+ *    indexer is searched, and each release comes back as its own
+ *    movie item in one merged grid (poster = the source's preview
+ *    screenshot via ImageProxy when available, generated art
+ *    otherwise). Tapping a release requests its stream: the exact
+ *    NZB, fileIdx resolved.
  *
  * Streams NEVER carry fileMustInclude. `servers` carries every enabled
  * NNTP provider in fallback order (see NntpConfig — strings are
@@ -44,10 +46,10 @@ import java.util.concurrent.TimeUnit
  */
 object BridgeLogic {
 
-    const val VERSION = "1.3.4"
+    const val VERSION = "1.4.0"
 
     // Indexers ask for a User-Agent that represents the application.
-    private const val UA_APP = "pt-bridge-app/1.3.4"
+    private const val UA_APP = "pt-bridge-app/1.4.0"
     private const val UA_BROWSER =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -161,7 +163,11 @@ object BridgeLogic {
         val nzbUrl: String,
         val size: Long,
         val pubDate: String,
-        val category: String
+        val category: String,
+        // Preview screenshot URL from the indexer, when it provides
+        // one. May embed a key — only ever fetched server-side
+        // through ImageProxy, never sent to the client or logged.
+        val imageUrl: String = ""
     )
 
     data class NzbFile(
@@ -635,15 +641,16 @@ object BridgeLogic {
         o.put(
             "description",
             "Search your Usenet indexers (and Easynews) straight from the " +
-                "search bar. One result per source; open it to see that " +
-                "source's releases. Hosted on your spare phone — add " +
-                "indexers in the PT Bridge app."
+                "search bar. Every release is its own item, with a " +
+                "preview screenshot when the source provides one. " +
+                "Hosted on your spare phone — add indexers in the " +
+                "PT Bridge app."
         )
         if (!host.isNullOrEmpty()) {
             o.put("logo", "http://$host/$token/search/poster/nzbfinder.png")
         }
         o.put("resources", JSONArray(listOf("catalog", "meta", "stream")))
-        o.put("types", JSONArray(listOf("series")))
+        o.put("types", JSONArray(listOf("movie")))
         o.put("idPrefixes", JSONArray(listOf("ptsearch")))
         val extra = JSONArray()
         val searchExtra = JSONObject()
@@ -651,7 +658,7 @@ object BridgeLogic {
         searchExtra.put("isRequired", true)
         extra.put(searchExtra)
         val catalog = JSONObject()
-        catalog.put("type", "series")
+        catalog.put("type", "movie")
         catalog.put("id", "usenet-search")
         catalog.put("name", "Usenet Indexers")
         catalog.put("extra", extra)
@@ -1452,9 +1459,148 @@ object BridgeLogic {
     }
 
     // ------------------------------------------------------------------
-    // Usenet Search addon: search bar -> one series item per indexer,
-    // its episodes are the releases, tapping one plays that exact NZB.
+    // Usenet Search addon: search bar -> one movie item per release,
+    // merged across sources into a poster grid (preview screenshot
+    // via ImageProxy when the source provides one, generated source
+    // art otherwise). Tapping a release requests its stream: the
+    // exact NZB, fileIdx resolved.
     // ------------------------------------------------------------------
+
+    private const val SEARCH_GRID_CAP = 100
+
+    // Release id -> catalog meta preview, so the meta endpoint can
+    // answer without re-searching. Display fields only, no secrets
+    // (poster URLs are bridge-local proxy/poster URLs).
+    private val releaseMetaById = ConcurrentHashMap<String, JSONObject>()
+
+    internal data class SearchCandidate(
+        val sourceId: String,
+        val sourceOrder: Int,
+        val score: Int,
+        val container: Boolean,
+        val order: Int,
+        val dedupeKey: String,
+        val meta: JSONObject
+    )
+
+    /**
+     * Merge per-source candidates into one grid: dedupe clearly
+     * identical releases (same normalized title and byte size),
+     * order by relevance score, then explicit-container titles,
+     * then source and original order. Cap the total with per-source
+     * fairness so one indexer cannot flood the grid, backfilling
+     * from skipped items when other sources run short.
+     */
+    internal fun mergeSearchCandidates(
+        candidates: List<SearchCandidate>,
+        cap: Int = SEARCH_GRID_CAP
+    ): List<SearchCandidate> {
+        val sorted = candidates.sortedWith(
+            compareByDescending<SearchCandidate> { it.score }
+                .thenByDescending { it.container }
+                .thenBy { it.sourceOrder }
+                .thenBy { it.order }
+        )
+        val seen = HashSet<String>()
+        val deduped = sorted.filter { seen.add(it.dedupeKey) }
+        if (deduped.size <= cap) return deduped
+        val sourceCount = deduped.map { it.sourceId }.distinct().size
+        val perSourceCap = if (sourceCount <= 1) {
+            cap
+        } else {
+            maxOf(20, (cap + sourceCount - 1) / sourceCount)
+        }
+        val taken = mutableListOf<SearchCandidate>()
+        val skipped = mutableListOf<SearchCandidate>()
+        val perSource = HashMap<String, Int>()
+        for (candidate in deduped) {
+            val count = perSource[candidate.sourceId] ?: 0
+            if (taken.size < cap && count < perSourceCap) {
+                taken.add(candidate)
+                perSource[candidate.sourceId] = count + 1
+            } else {
+                skipped.add(candidate)
+            }
+        }
+        for (candidate in skipped) {
+            if (taken.size >= cap) break
+            taken.add(candidate)
+        }
+        // Backfilled items rejoin in relevance order, not at the end.
+        val takenSet = taken.toHashSet()
+        return deduped.filter { it in takenSet }
+    }
+
+    /** Clearly-identical key: normalized title + exact byte size. */
+    internal fun dedupeKey(
+        sourceId: String,
+        title: String,
+        size: Long,
+        order: Int
+    ): String {
+        val normalized = title.lowercase().filter { it.isLetterOrDigit() }
+        return if (size > 0 && normalized.isNotEmpty()) {
+            "$normalized|$size"
+        } else {
+            // Unknown size: never dedupe across sources on title alone.
+            "$sourceId|$normalized|$order"
+        }
+    }
+
+    private val CONTAINER_TITLE_RE = Regex(
+        "(\\.(mp4|mkv|wmv|avi)\\b|\\b(mp4|mkv|wmv|avi)\\b)",
+        RegexOption.IGNORE_CASE
+    )
+
+    /**
+     * One release as a catalog/meta item. Poster is the proxied
+     * preview screenshot (landscape) when the source provided one,
+     * else the generated per-source art. Name/overview carry the
+     * source, size and date so grid tiles stay readable.
+     */
+    private fun releaseMeta(
+        id: String,
+        sourceId: String,
+        sourceName: String,
+        title: String,
+        overviewParts: List<String>,
+        imageId: String,
+        host: String?,
+        token: String,
+        releasedIso: String?
+    ): JSONObject {
+        val meta = JSONObject()
+        meta.put("id", id)
+        meta.put("type", "movie")
+        meta.put("name", title)
+        if (!host.isNullOrEmpty()) {
+            if (imageId.isNotEmpty()) {
+                val imageUrl = "http://$host/$token/img/$imageId"
+                meta.put("poster", imageUrl)
+                meta.put("background", imageUrl)
+                meta.put("posterShape", "landscape")
+            } else {
+                meta.put(
+                    "poster",
+                    "http://$host/$token/search/poster/$sourceId.png"
+                )
+                meta.put("posterShape", "poster")
+            }
+        }
+        val description = (listOf(sourceName) + overviewParts)
+            .filter { it.isNotEmpty() }
+            .joinToString(" · ")
+        meta.put("description", description)
+        releasedIso?.take(4)?.toIntOrNull()?.let {
+            meta.put("releaseInfo", it.toString())
+        }
+        val hints = JSONObject()
+        hints.put("defaultVideoId", id)
+        meta.put("behaviorHints", hints)
+        if (releaseMetaById.size > 2000) releaseMetaById.clear()
+        releaseMetaById[id] = meta
+        return meta
+    }
 
     fun handleSearchCatalog(
         prefs: Prefs,
@@ -1520,6 +1666,7 @@ object BridgeLogic {
         noteCompleted()
         val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000L
 
+        val candidates = mutableListOf<SearchCandidate>()
         indexers.forEachIndexed { i, indexer ->
             val future = indexerFutures[i]
             val cutOff = !future.isDone
@@ -1572,16 +1719,66 @@ object BridgeLogic {
                 )
                 return@forEachIndexed
             }
-            metas.put(
-                searchSourceMeta(
-                    sourceId = indexer.id,
-                    sourceName = indexer.name,
-                    query = q,
-                    count = kept.size,
-                    host = host,
-                    token = token
+            val queryTerms = filtered?.queryTerms ?: emptyList()
+            kept.forEachIndexed { order, item ->
+                val imageId = if (item.imageUrl.isNotEmpty()) {
+                    ImageProxy.register(
+                        item.imageUrl, indexer.id, indexer.name,
+                        ImageProxy.AuthKind.INDEXER
+                    )
+                } else {
+                    ""
+                }
+                // Self-contained payload (display info + guid or
+                // enclosure URL) so meta/stream survive a restart.
+                // The image travels as a proxy id only — the upstream
+                // URL, which may embed a key, never reaches the client.
+                val payload = JSONObject()
+                if (item.guid.isNotEmpty()) {
+                    payload.put("g", item.guid)
+                } else {
+                    payload.put("u", item.nzbUrl)
+                }
+                payload.put("t", item.title)
+                payload.put("s", item.size)
+                payload.put("d", item.pubDate)
+                payload.put("c", item.category)
+                payload.put("img", imageId)
+                val id = "ptsearch:${indexer.id}:rel:" +
+                    b64url("j:" + payload.toString())
+                val overviewParts = mutableListOf<String>()
+                if (item.size > 0) overviewParts.add(fmtSize(item.size))
+                if (item.category.isNotEmpty()) {
+                    overviewParts.add(item.category)
+                }
+                if (item.pubDate.isNotEmpty()) {
+                    overviewParts.add(item.pubDate)
+                }
+                candidates.add(
+                    SearchCandidate(
+                        sourceId = indexer.id,
+                        sourceOrder = i,
+                        score = Relevance.matchedCount(queryTerms, item.title),
+                        container = CONTAINER_TITLE_RE
+                            .containsMatchIn(item.title),
+                        order = order,
+                        dedupeKey = dedupeKey(
+                            indexer.id, item.title, item.size, order
+                        ),
+                        meta = releaseMeta(
+                            id = id,
+                            sourceId = indexer.id,
+                            sourceName = indexer.name,
+                            title = item.title,
+                            overviewParts = overviewParts,
+                            imageId = imageId,
+                            host = host,
+                            token = token,
+                            releasedIso = pubDateToIso(item.pubDate)
+                        )
+                    )
                 )
-            )
+            }
         }
 
         if (easynewsFuture != null) {
@@ -1635,104 +1832,113 @@ object BridgeLogic {
                                 ?: "${outcome?.rawDataCount ?: 0} raw, 0 relevant")
                     )
                 } else {
-                    metas.put(
-                        searchSourceMeta(
-                            sourceId = Easynews.SOURCE_ID,
-                            sourceName = Easynews.SOURCE_NAME,
-                            query = q,
-                            count = kept.size,
-                            host = host,
-                            token = token
+                    val queryTerms = filtered?.queryTerms ?: emptyList()
+                    kept.forEachIndexed { order, item ->
+                        val imageId = if (item.thumbnailUrl.isNotEmpty()) {
+                            ImageProxy.register(
+                                item.thumbnailUrl,
+                                Easynews.SOURCE_ID,
+                                Easynews.SOURCE_NAME,
+                                ImageProxy.AuthKind.EASYNEWS
+                            )
+                        } else {
+                            ""
+                        }
+                        // Self-contained payload (download URL +
+                        // display info, no credentials) so playback
+                        // survives an app restart.
+                        val payload = JSONObject()
+                        payload.put("u", item.downloadUrl)
+                        payload.put("t", item.filename)
+                        payload.put("s", item.sizeBytes)
+                        payload.put("dur", item.durationText)
+                        payload.put("res", item.fullres)
+                        payload.put("ts", item.ts)
+                        payload.put("img", imageId)
+                        val id = "ptsearch:${Easynews.SOURCE_ID}:rel:" +
+                            b64url("e:" + payload.toString())
+                        val overviewParts = mutableListOf<String>()
+                        if (item.sizeBytes > 0) {
+                            overviewParts.add(fmtSize(item.sizeBytes))
+                        } else if (item.sizeText.isNotEmpty()) {
+                            overviewParts.add(item.sizeText)
+                        }
+                        if (item.durationText.isNotEmpty()) {
+                            overviewParts.add(item.durationText)
+                        }
+                        if (item.fullres.isNotEmpty()) {
+                            overviewParts.add(item.fullres)
+                        }
+                        candidates.add(
+                            SearchCandidate(
+                                sourceId = Easynews.SOURCE_ID,
+                                sourceOrder = indexers.size,
+                                score = Relevance.matchedCount(
+                                    queryTerms, item.filename
+                                ),
+                                container = CONTAINER_TITLE_RE
+                                    .containsMatchIn(item.filename),
+                                order = order,
+                                dedupeKey = dedupeKey(
+                                    Easynews.SOURCE_ID,
+                                    item.filename,
+                                    item.sizeBytes,
+                                    order
+                                ),
+                                meta = releaseMeta(
+                                    id = id,
+                                    sourceId = Easynews.SOURCE_ID,
+                                    sourceName = Easynews.SOURCE_NAME,
+                                    title = item.filename,
+                                    overviewParts = overviewParts,
+                                    imageId = imageId,
+                                    host = host,
+                                    token = token,
+                                    releasedIso = if (item.ts > 0) {
+                                        epochToIso(item.ts)
+                                    } else {
+                                        null
+                                    }
+                                )
+                            )
                         )
-                    )
+                    }
                 }
             }
+        }
+
+        for (candidate in mergeSearchCandidates(candidates)) {
+            metas.put(candidate.meta)
         }
         return JSONObject().put("metas", metas)
     }
 
-    /** One catalog item per source: "NZBFinder: {query}", count in text. */
-    private fun searchSourceMeta(
-        sourceId: String,
-        sourceName: String,
-        query: String,
-        count: Int,
-        host: String?,
-        token: String
-    ): JSONObject {
-        val meta = JSONObject()
-        meta.put("id", "ptsearch:$sourceId:${b64url(query)}")
-        meta.put("type", "series")
-        meta.put("name", "$sourceName: $query")
-        if (!host.isNullOrEmpty()) {
-            meta.put("poster", "http://$host/$token/search/poster/$sourceId.png")
+    /** "ptsearch:{sourceId}:rel:{base64url(payload)}" -> (sourceId, payload). */
+    private fun parseReleaseId(id: String): Pair<String, String>? {
+        val parts = id.split(':')
+        if (parts.size != 4 || parts[0] != "ptsearch" || parts[2] != "rel") {
+            return null
         }
-        meta.put(
-            "description",
-            "$count relevant results for '$query' on $sourceName. " +
-                "Open to see the releases; tap one to play it."
-        )
-        return meta
+        val payload = unb64url(parts[3]) ?: return null
+        return parts[1] to payload
     }
 
     /**
-     * Run one source search under the NuVio-facing deadline. Returns
-     * (outcome, cutOff); timing is recorded for debug either way.
+     * Meta for one search release: the catalog preview plus a
+     * single video whose id is the release id itself, with
+     * defaultVideoId set — the tap-to-stream shape clients handle
+     * best. Display fields come from the in-memory preview when
+     * present, else from the self-contained id payload (restart).
      */
-    private fun <T> awaitSearch(
-        sourceId: String,
-        block: () -> T
-    ): Pair<T?, Boolean> {
-        val startedNs = System.nanoTime()
-        val future = ioPool.submit(object : Callable<T> {
-            override fun call(): T = block()
-        })
-        return try {
-            val value = future.get(SEARCH_DEADLINE_MS, TimeUnit.MILLISECONDS)
-            recordTiming(
-                sourceId, "search",
-                (System.nanoTime() - startedNs) / 1_000_000L, false
-            )
-            value to false
-        } catch (e: java.util.concurrent.TimeoutException) {
-            future.cancel(true)
-            recordTiming(sourceId, "search", SEARCH_DEADLINE_MS, true)
-            LogBuffer.add(
-                "search meta $sourceId: cut off by " +
-                    "${SEARCH_DEADLINE_MS / 1000}s deadline"
-            )
-            null to true
-        } catch (e: Exception) {
-            recordTiming(
-                sourceId, "search",
-                (System.nanoTime() - startedNs) / 1_000_000L, false
-            )
-            null to false
-        }
-    }
-
-    private val CONTAINER_TITLE_RE = Regex(
-        "(\\.(mp4|mkv|wmv|avi)\\b|\\b(mp4|mkv|wmv|avi)\\b)",
-        RegexOption.IGNORE_CASE
-    )
-
-    /**
-     * Within relevance order, releases that explicitly name a video
-     * container come first — they are likelier to stream directly
-     * than packed releases. Stable; no NZBs are pre-downloaded.
-     */
-    private fun <T> containerFirst(items: List<T>, titleOf: (T) -> String): List<T> =
-        items.sortedBy { if (CONTAINER_TITLE_RE.containsMatchIn(titleOf(it))) 0 else 1 }
-
     fun handleSearchMeta(
         prefs: Prefs,
         id: String,
         host: String?,
         token: String
     ): JSONObject {
-        val parsed = parseSearchId(id)
+        val parsed = parseReleaseId(id)
         val sourceId = parsed?.first ?: ""
-        val query = parsed?.second ?: ""
+        val payload = parsed?.second ?: ""
         val isEasynews = sourceId == Easynews.SOURCE_ID
         val indexer = if (isEasynews) {
             null
@@ -1745,148 +1951,61 @@ object BridgeLogic {
             else -> sourceId
         }
 
-        val meta = JSONObject()
-        meta.put("id", id)
-        meta.put("type", "series")
-        meta.put("name", if (query.isEmpty()) sourceName else "$sourceName: $query")
-        if (sourceId.isNotEmpty() && !host.isNullOrEmpty()) {
-            meta.put("poster", "http://$host/$token/search/poster/$sourceId.png")
+        val cached = releaseMetaById[id]
+        val meta = if (cached != null) {
+            JSONObject(cached.toString())
+        } else {
+            // Rebuild from the payload: "j:{...}" (indexer) or
+            // "e:{...}" (Easynews); legacy "g:"/"u:" carry no title.
+            val data = if (payload.length > 2 &&
+                (payload.startsWith("j:") || payload.startsWith("e:"))
+            ) {
+                try {
+                    JSONObject(payload.substring(2))
+                } catch (e: Exception) {
+                    null
+                }
+            } else {
+                null
+            }
+            val title = data?.optString("t")?.ifEmpty { null }
+                ?: "Usenet release"
+            val overviewParts = mutableListOf<String>()
+            val size = data?.optLong("s", 0L) ?: 0L
+            if (size > 0) overviewParts.add(fmtSize(size))
+            data?.optString("c")?.takeIf { it.isNotEmpty() }
+                ?.let { overviewParts.add(it) }
+            data?.optString("d")?.takeIf { it.isNotEmpty() }
+                ?.let { overviewParts.add(it) }
+            data?.optString("dur")?.takeIf { it.isNotEmpty() }
+                ?.let { overviewParts.add(it) }
+            data?.optString("res")?.takeIf { it.isNotEmpty() }
+                ?.let { overviewParts.add(it) }
+            val ts = data?.optLong("ts", 0L) ?: 0L
+            releaseMeta(
+                id = id,
+                sourceId = sourceId,
+                sourceName = sourceName,
+                title = title,
+                overviewParts = overviewParts,
+                imageId = data?.optString("img") ?: "",
+                host = host,
+                token = token,
+                releasedIso = when {
+                    ts > 0 -> epochToIso(ts)
+                    else -> data?.optString("d")
+                        ?.let { pubDateToIso(it) }
+                }
+            )
         }
 
+        val video = JSONObject()
+        video.put("id", id)
+        video.put("title", meta.optString("name"))
+        meta.optString("description").takeIf { it.isNotEmpty() }
+            ?.let { video.put("overview", it) }
         val videos = JSONArray()
-        when {
-            isEasynews && prefs.easynewsSearchReady() && query.isNotEmpty() -> {
-                val (found, cutOff) = awaitSearch(Easynews.SOURCE_ID) {
-                    Easynews.search(
-                        prefs.easynewsUsername.trim(), prefs.easynewsPassword, query
-                    )
-                }
-                val outcome = found ?: Easynews.Outcome(
-                    emptyList(), 0,
-                    if (cutOff) "timed out — try again" else "search failed"
-                )
-                val filtered = Relevance.filter(query, outcome.items) { it.filename }
-                val kept = containerFirst(filtered.kept) { it.filename }
-                recordStatus(
-                    Easynews.SOURCE_ID,
-                    if (cutOff) {
-                        "timed out after ${SEARCH_DEADLINE_MS / 1000}s — omitted this time"
-                    } else {
-                        outcomeStatus(
-                            Easynews.SOURCE_ID, outcome.rawDataCount, kept.size,
-                            outcome.error, rateLimited = false,
-                            fallbackUsed = filtered.fallbackUsed
-                        )
-                    },
-                    addon = "search"
-                )
-                meta.put(
-                    "description",
-                    "${kept.size} relevant results for '$query' on Easynews." +
-                        (outcome.error?.let { " ($it)" } ?: "")
-                )
-                kept.take(SEARCH_LIMIT).forEachIndexed { i, item ->
-                    val video = JSONObject()
-                    // Self-contained payload (download URL + display info,
-                    // no credentials) so playback survives an app restart.
-                    val payload = JSONObject()
-                    payload.put("u", item.downloadUrl)
-                    payload.put("t", item.filename)
-                    payload.put("s", item.sizeBytes)
-                    video.put(
-                        "id",
-                        "ptsearch:${Easynews.SOURCE_ID}:rel:${b64url("e:" + payload.toString())}"
-                    )
-                    video.put("title", item.filename)
-                    video.put("season", 1)
-                    video.put("episode", i + 1)
-                    if (item.ts > 0) {
-                        video.put("released", epochToIso(item.ts))
-                    }
-                    val overviewParts = mutableListOf<String>()
-                    if (item.sizeBytes > 0) {
-                        overviewParts.add(fmtSize(item.sizeBytes))
-                    } else if (item.sizeText.isNotEmpty()) {
-                        overviewParts.add(item.sizeText)
-                    }
-                    if (item.durationText.isNotEmpty()) {
-                        overviewParts.add(item.durationText)
-                    }
-                    if (item.fullres.isNotEmpty()) overviewParts.add(item.fullres)
-                    if (overviewParts.isNotEmpty()) {
-                        video.put("overview", overviewParts.joinToString(" · "))
-                    }
-                    videos.put(video)
-                }
-            }
-
-            indexer != null && indexer.apiKey.trim().isNotEmpty() && query.isNotEmpty() -> {
-                val (found, cutOff) = awaitSearch(indexer.id) {
-                    searchIndexer(
-                        indexer, query,
-                        category = indexer.searchCategory,
-                        addon = "search"
-                    )
-                }
-                val outcome = found ?: SearchOutcome(
-                    emptyList(), 0,
-                    if (cutOff) "timed out — try again" else "search failed",
-                    false
-                )
-                val filtered = Relevance.filter(query, outcome.items) { it.title }
-                val kept = containerFirst(filtered.kept) { it.title }
-                recordStatus(
-                    indexer.id,
-                    if (cutOff) {
-                        "timed out after ${SEARCH_DEADLINE_MS / 1000}s — omitted this time"
-                    } else {
-                        outcomeStatus(
-                            indexer.id, outcome.items.size, kept.size,
-                            outcome.error, outcome.rateLimited,
-                            category = indexer.searchCategory,
-                            fallbackUsed = filtered.fallbackUsed
-                        )
-                    },
-                    addon = "search"
-                )
-                meta.put(
-                    "description",
-                    "${kept.size} relevant results for '$query' on ${indexer.name}." +
-                        (outcome.error?.let { " ($it)" } ?: "")
-                )
-                kept.take(SEARCH_LIMIT).forEachIndexed { i, item ->
-                    val video = JSONObject()
-                    val payload = if (item.guid.isNotEmpty()) {
-                        "g:" + item.guid
-                    } else {
-                        "u:" + item.nzbUrl
-                    }
-                    video.put("id", "ptsearch:${indexer.id}:rel:${b64url(payload)}")
-                    video.put("title", item.title)
-                    video.put("season", 1)
-                    video.put("episode", i + 1)
-                    pubDateToIso(item.pubDate)?.let { video.put("released", it) }
-                    val overviewParts = mutableListOf<String>()
-                    if (item.size > 0) overviewParts.add(fmtSize(item.size))
-                    if (item.category.isNotEmpty()) overviewParts.add(item.category)
-                    if (overviewParts.isNotEmpty()) {
-                        video.put("overview", overviewParts.joinToString(" · "))
-                    }
-                    videos.put(video)
-                }
-            }
-
-            else -> {
-                meta.put(
-                    "description",
-                    if (isEasynews) {
-                        "Easynews search is not set up in the PT Bridge app."
-                    } else {
-                        "Indexer not configured in the PT Bridge app."
-                    }
-                )
-            }
-        }
+        videos.put(video)
         meta.put("videos", videos)
         return JSONObject().put("meta", meta)
     }
@@ -1943,6 +2062,33 @@ object BridgeLogic {
         val refKey: String
         val fallbackTitle: String
         when {
+            // Current payload: JSON with guid or enclosure URL plus
+            // display fields (title survives an app restart).
+            payload.startsWith("j:") -> {
+                val data = try {
+                    JSONObject(payload.substring(2))
+                } catch (e: Exception) {
+                    return empty
+                }
+                val guid = data.optString("g").trim()
+                val url = data.optString("u").trim()
+                fallbackTitle = data.optString("t")
+                    .ifEmpty { "Usenet release" }
+                when {
+                    guid.isNotEmpty() -> {
+                        nzbUrl = indexer.apiUrl.trim().trimEnd('/') +
+                            "?t=get&id=" + enc(guid) +
+                            "&apikey=" + enc(indexer.apiKey.trim())
+                        refKey = indexer.id + "|" + guid
+                    }
+                    url.startsWith("http") -> {
+                        nzbUrl = url
+                        refKey = indexer.id + "|" + url
+                    }
+                    else -> return empty
+                }
+            }
+            // Legacy payloads from the series/episode layout.
             payload.startsWith("g:") -> {
                 val guid = payload.substring(2)
                 if (guid.isEmpty()) return empty
@@ -1974,14 +2120,6 @@ object BridgeLogic {
             packedLabel = resolution.packedLabel
         )
         return JSONObject().put("streams", JSONArray(listOf(stream)))
-    }
-
-    /** "ptsearch:{indexerId}:{base64url(query)}" -> (indexerId, query). */
-    private fun parseSearchId(id: String): Pair<String, String>? {
-        val parts = id.split(':')
-        if (parts.size != 3 || parts[0] != "ptsearch") return null
-        val query = unb64url(parts[2]) ?: return null
-        return parts[1] to query
     }
 
     private fun b64url(s: String): String =
@@ -2202,6 +2340,16 @@ object BridgeLogic {
                 )
                 info.put("relevanceFallback", filtered.fallbackUsed)
                 info.put("rawCount", outcome.items.size)
+                // How many results carried a preview screenshot
+                // (counts only — image URLs never appear in debug).
+                info.put(
+                    "imageCount",
+                    outcome.items.count { it.imageUrl.isNotEmpty() }
+                )
+                info.put(
+                    "relevantImageCount",
+                    filtered.kept.count { it.imageUrl.isNotEmpty() }
+                )
                 info.put("relevantCount", filtered.kept.size)
                 info.put("filteredCount", filtered.kept.size)
                 info.put("count", filtered.kept.size)
@@ -2270,6 +2418,15 @@ object BridgeLogic {
             )
             easy.put("relevanceFallback", filtered.fallbackUsed)
             easy.put("rawCount", outcome.rawDataCount)
+            easy.put(
+                "imageCount",
+                outcome.items.count { it.thumbnailUrl.isNotEmpty() }
+            )
+            easy.put(
+                "relevantImageCount",
+                filtered.kept.count { it.thumbnailUrl.isNotEmpty() }
+            )
+            easy.put("itemKeys", JSONArray(outcome.itemKeys))
             easy.put("parsedCount", outcome.items.size)
             easy.put("resultsTotal", outcome.resultsTotal)
             easy.put("returned", outcome.returned)
@@ -2521,6 +2678,23 @@ object BridgeLogic {
         setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
     )
     private val ENCLOSURE_RE = Regex("<enclosure[^>]*url=\"([^\"]+)\"", RegexOption.IGNORE_CASE)
+    private val ENCLOSURE_TAG_RE = Regex("<enclosure\\b[^>]*>", RegexOption.IGNORE_CASE)
+    private val ATTR_NAME_RE = Regex("\\bname=\"([^\"]*)\"", RegexOption.IGNORE_CASE)
+    private val ATTR_VALUE_RE = Regex("\\bvalue=\"([^\"]*)\"", RegexOption.IGNORE_CASE)
+    private val ATTR_URL_RE = Regex("\\burl=\"([^\"]*)\"", RegexOption.IGNORE_CASE)
+    private val ATTR_TYPE_RE = Regex("\\btype=\"([^\"]*)\"", RegexOption.IGNORE_CASE)
+    private val NEWZNAB_ATTR_TAG_RE =
+        Regex("<newznab:attr\\b[^>]*>", RegexOption.IGNORE_CASE)
+    private val MEDIA_THUMB_RE = Regex(
+        "<media:thumbnail\\b[^>]*\\burl=\"([^\"]+)\"",
+        RegexOption.IGNORE_CASE
+    )
+    private val MEDIA_CONTENT_TAG_RE =
+        Regex("<media:content\\b[^>]*>", RegexOption.IGNORE_CASE)
+    private val IMG_SRC_RE = Regex(
+        "<img\\b[^>]*\\bsrc=\"([^\"]+)\"",
+        RegexOption.IGNORE_CASE
+    )
     private val SIZE_ATTR_RE = Regex(
         "<newznab:attr[^>]*name=\"size\"[^>]*value=\"(\\d+)\"",
         RegexOption.IGNORE_CASE
@@ -2572,12 +2746,106 @@ object BridgeLogic {
         RegexOption.IGNORE_CASE
     )
 
-    private fun parseNewznabXml(xml: String): List<NzbItem> {
+    // Preview-image attr names, most screenshot-like first. Indexers
+    // vary: some attach cover/preview URLs, many attach nothing.
+    private val IMAGE_ATTR_PRIORITY = listOf(
+        "preview", "thumbnail", "thumb", "screenshot", "sampleimage",
+        "coverurl", "backdropcoverurl", "image", "poster", "cover"
+    )
+
+    /**
+     * Preview screenshot URL from one Newznab item body, or "".
+     * Generic by design: newznab:attr image-ish names (either
+     * attribute order), media:thumbnail / media:content image
+     * elements, image enclosures, and an <img> embedded in the
+     * description as a last resort. Values must be http(s) URLs.
+     * The URL may embed a key — callers must only fetch it
+     * server-side through ImageProxy.
+     */
+    internal fun extractImageUrl(itemBody: String): String {
+        fun usable(raw: String?): String {
+            val value = raw?.let { unescapeXml(it).trim() } ?: return ""
+            return if (value.startsWith("http://") ||
+                value.startsWith("https://")
+            ) {
+                value
+            } else {
+                ""
+            }
+        }
+        // newznab:attr image fields, screenshot-like names first.
+        val attrs = HashMap<String, String>()
+        for (tag in NEWZNAB_ATTR_TAG_RE.findAll(itemBody)) {
+            val name = ATTR_NAME_RE.find(tag.value)
+                ?.groupValues?.get(1)?.trim()?.lowercase() ?: continue
+            val value = ATTR_VALUE_RE.find(tag.value)
+                ?.groupValues?.get(1) ?: continue
+            if (name !in attrs) attrs[name] = value
+        }
+        for (name in IMAGE_ATTR_PRIORITY) {
+            usable(attrs[name]).takeIf { it.isNotEmpty() }?.let { return it }
+        }
+        for ((name, value) in attrs) {
+            if (IMAGE_ATTR_PRIORITY.any { name.contains(it) }) {
+                usable(value).takeIf { it.isNotEmpty() }?.let { return it }
+            }
+        }
+        usable(MEDIA_THUMB_RE.find(itemBody)?.groupValues?.get(1))
+            .takeIf { it.isNotEmpty() }?.let { return it }
+        for (tag in MEDIA_CONTENT_TAG_RE.findAll(itemBody)) {
+            val type = ATTR_TYPE_RE.find(tag.value)
+                ?.groupValues?.get(1)?.lowercase() ?: ""
+            val medium = Regex("\\bmedium=\"([^\"]*)\"", RegexOption.IGNORE_CASE)
+                .find(tag.value)?.groupValues?.get(1)?.lowercase() ?: ""
+            if (type.startsWith("image/") || medium == "image") {
+                usable(ATTR_URL_RE.find(tag.value)?.groupValues?.get(1))
+                    .takeIf { it.isNotEmpty() }?.let { return it }
+            }
+        }
+        for (tag in ENCLOSURE_TAG_RE.findAll(itemBody)) {
+            val type = ATTR_TYPE_RE.find(tag.value)
+                ?.groupValues?.get(1)?.lowercase() ?: ""
+            if (type.startsWith("image/")) {
+                usable(ATTR_URL_RE.find(tag.value)?.groupValues?.get(1))
+                    .takeIf { it.isNotEmpty() }?.let { return it }
+            }
+        }
+        return usable(IMG_SRC_RE.find(itemBody)?.groupValues?.get(1))
+    }
+
+    /**
+     * The NZB enclosure URL from one item body. Items can carry an
+     * extra image enclosure; prefer an enclosure that looks like an
+     * NZB (type or .nzb/get URL), else the first non-image one.
+     */
+    internal fun enclosureUrl(itemBody: String): String? {
+        var firstNonImage: String? = null
+        for (tag in ENCLOSURE_TAG_RE.findAll(itemBody)) {
+            val url = ATTR_URL_RE.find(tag.value)
+                ?.groupValues?.get(1)?.let { unescapeXml(it).trim() }
+                ?: continue
+            val type = ATTR_TYPE_RE.find(tag.value)
+                ?.groupValues?.get(1)?.lowercase() ?: ""
+            if (type.contains("nzb") || url.contains(".nzb", true) ||
+                url.contains("t=get", true)
+            ) {
+                return url
+            }
+            if (!type.startsWith("image/") && firstNonImage == null) {
+                firstNonImage = url
+            }
+        }
+        return firstNonImage
+            ?: ENCLOSURE_RE.find(itemBody)?.groupValues?.get(1)
+                ?.let { unescapeXml(it).trim() }
+    }
+
+    internal fun parseNewznabXml(xml: String): List<NzbItem> {
         val items = mutableListOf<NzbItem>()
         for (m in ITEM_RE.findAll(xml)) {
             val body = m.groupValues[1]
             val title = TITLE_RE.find(body)?.groupValues?.get(1)
-            val enclosure = ENCLOSURE_RE.find(body)?.groupValues?.get(1)
+            val enclosure = enclosureUrl(body)
             if (title == null || enclosure == null) continue
             val size = SIZE_ATTR_RE.find(body)?.groupValues?.get(1)?.toLongOrNull()
                 ?: SIZE_EL_RE.find(body)?.groupValues?.get(1)?.toLongOrNull()
@@ -2591,10 +2859,11 @@ object BridgeLogic {
                 NzbItem(
                     title = unescapeXml(title).trim(),
                     guid = parseGuid(body),
-                    nzbUrl = unescapeXml(enclosure).trim(),
+                    nzbUrl = enclosure,
                     size = size,
                     pubDate = pubDate,
-                    category = category
+                    category = category,
+                    imageUrl = extractImageUrl(body)
                 )
             )
         }

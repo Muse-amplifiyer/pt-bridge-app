@@ -28,6 +28,7 @@ class BridgeService : Service() {
     override fun onCreate() {
         super.onCreate()
         createChannel()
+        ImageProxy.init(cacheDir)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {

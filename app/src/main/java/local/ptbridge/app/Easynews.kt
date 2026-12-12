@@ -24,6 +24,14 @@ import java.util.concurrent.ConcurrentHashMap
  * Download URL: {downURL}/{dlFarm}/{dlPort}/{hash}{ext}/{title}{ext},
  * fetched with the same Basic Auth header.
  *
+ * Thumbnails: the reference addon does not surface a verified
+ * thumbnail field, so parsing is defensive — any item field whose
+ * name hints thumbnail/preview/image/poster and whose value is an
+ * http(s) URL is taken as the preview image. Debug reports the
+ * first item's field names (names only) so the real shape can be
+ * confirmed from a live paste. Thumbnail URLs are only ever fetched
+ * server-side through ImageProxy; they never reach the client.
+ *
  * Credentials are entered by the user in the app and stored only in
  * app-private storage. They are never logged; the download URL itself
  * carries no credentials (auth travels in the stream's headers).
@@ -51,7 +59,8 @@ object Easynews {
         val durationText: String,
         val fullres: String,
         val ts: Long,            // post time, epoch seconds (0 if unknown)
-        val downloadUrl: String  // no credentials in this URL
+        val downloadUrl: String, // no credentials in this URL
+        val thumbnailUrl: String = "" // preview image, proxy-only
     ) {
         val filename: String get() = title + ext
     }
@@ -67,7 +76,10 @@ object Easynews {
         val returned: Long = -1,
         val hidden: Long = -1,
         val shapeHint: String? = null,
-        val fromCache: Boolean = false
+        val fromCache: Boolean = false,
+        // Field names of the first data item (names only, no values),
+        // so debug can confirm the live response shape.
+        val itemKeys: List<String> = emptyList()
     )
 
     // normalized query -> (timestamp, items). Download URLs inside carry
@@ -172,23 +184,55 @@ object Easynews {
             resultsTotal = parsed.resultsTotal,
             returned = parsed.returned,
             hidden = parsed.hidden,
-            shapeHint = parsed.shapeHint
+            shapeHint = parsed.shapeHint,
+            itemKeys = parsed.itemKeys
         )
         cache[cacheKey] = System.currentTimeMillis() to outcome
         return outcome
     }
 
-    private data class Parsed(
+    internal data class Parsed(
         val items: List<Item>,
         val rawDataCount: Int,
         val resultsTotal: Long,
         val returned: Long,
         val hidden: Long,
-        val shapeHint: String?
+        val shapeHint: String?,
+        val itemKeys: List<String> = emptyList()
     )
 
+    private val THUMB_KEY_HINTS = listOf(
+        "thumb", "preview", "image", "poster", "screenshot", "cover"
+    )
+
+    /**
+     * Defensive thumbnail extraction: the first field whose name
+     * hints at a preview image and whose value is an http(s) URL.
+     * Relative/protocol-relative values are resolved against the
+     * members host. Empty when nothing plausible is present.
+     */
+    internal fun thumbnailOf(file: JSONObject): String {
+        val keys = file.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            val lower = key.lowercase()
+            if (THUMB_KEY_HINTS.none { lower.contains(it) }) continue
+            var value = file.optString(key).trim()
+            if (value.startsWith("//")) value = "https:$value"
+            if (value.startsWith("/")) {
+                value = "https://members.easynews.com$value"
+            }
+            if (value.startsWith("http://") ||
+                value.startsWith("https://")
+            ) {
+                return value
+            }
+        }
+        return ""
+    }
+
     /** Defensive parse: unknown/missing fields degrade, never crash. */
-    private fun parseResponse(body: String): Parsed {
+    internal fun parseResponse(body: String): Parsed {
         val root = JSONObject(body)
         var downUrl = root.optString("downURL").trim().trimEnd('/')
         if (downUrl.startsWith("//")) downUrl = "https:$downUrl"
@@ -230,7 +274,8 @@ object Easynews {
                         durationText = file.optString("14").trim(),
                         fullres = file.optString("fullres").trim(),
                         ts = file.optLong("ts", 0L),
-                        downloadUrl = downloadUrl
+                        downloadUrl = downloadUrl,
+                        thumbnailUrl = thumbnailOf(file)
                     )
                 )
             }
@@ -246,13 +291,20 @@ object Easynews {
         } else {
             null
         }
+        val firstItemKeys = data?.optJSONObject(0)?.let { first ->
+            val names = mutableListOf<String>()
+            val it = first.keys()
+            while (it.hasNext() && names.size < 40) names.add(it.next())
+            names.sorted()
+        } ?: emptyList()
         return Parsed(
             items = items,
             rawDataCount = rawCount,
             resultsTotal = root.optLong("results", -1),
             returned = root.optLong("returned", -1),
             hidden = root.optLong("hidden", -1),
-            shapeHint = hint
+            shapeHint = hint,
+            itemKeys = firstItemKeys
         )
     }
 

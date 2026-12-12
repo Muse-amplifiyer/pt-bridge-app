@@ -16,10 +16,11 @@ import java.util.concurrent.Executors
  *   /{token}/manifest.json                        PT Bridge
  *   /{token}/stream/{type}/{id}.json              type: movie or Porn
  *   /{token}/search/manifest.json                 Usenet Search (standalone)
- *   /{token}/search/catalog/series/usenet-search/search={q}.json
- *   /{token}/search/meta/series/{id}.json
- *   /{token}/search/stream/series/{id}.json
- *   /{token}/search/poster/{indexerId}.png
+ *   /{token}/search/catalog/movie/usenet-search/search={q}.json
+ *   /{token}/search/meta/movie/{id}.json
+ *   /{token}/search/stream/movie/{id}.json
+ *   /{token}/search/poster/{indexerId}.png        generated source art
+ *   /{token}/img/{id}                             proxied preview image
  *   /{token}/debug/...                            diagnostics, no secrets
  *
  * Anything else is 404 except a plain root status page (no secrets, no
@@ -243,22 +244,25 @@ class HttpServer(
                 val query = catalogSearchQuery(rest)
                 val body = BridgeLogic.handleSearchCatalog(prefs, query, host, token)
                 val count = body.optJSONArray("metas")?.length() ?: 0
-                LogBuffer.add("search catalog q=$query -> $count indexer items")
+                LogBuffer.add("search catalog q=$query -> $count releases")
                 respond(socket, 200, "application/json", body.toString(), headOnly)
             }
 
+            // Movie is the current layout; series is accepted as an
+            // alias so a client still holding the old manifest gets
+            // answers instead of 404s until it refreshes.
             rest.size == 4 && rest[0] == "search" && rest[1] == "meta" &&
-                rest[2] == "series" && rest[3].endsWith(".json") -> {
+                (rest[2] == "movie" || rest[2] == "series") &&
+                rest[3].endsWith(".json") -> {
                 val id = Uri.decode(rest[3].removeSuffix(".json"))
                 val body = BridgeLogic.handleSearchMeta(prefs, id, host, token)
-                val videos = body.optJSONObject("meta")
-                    ?.optJSONArray("videos")?.length() ?: 0
-                LogBuffer.add("search meta -> $videos releases")
+                LogBuffer.add("search meta -> release")
                 respond(socket, 200, "application/json", body.toString(), headOnly)
             }
 
             rest.size == 4 && rest[0] == "search" && rest[1] == "stream" &&
-                rest[2] == "series" && rest[3].endsWith(".json") -> {
+                (rest[2] == "movie" || rest[2] == "series") &&
+                rest[3].endsWith(".json") -> {
                 val id = Uri.decode(rest[3].removeSuffix(".json"))
                 val body = BridgeLogic.handleSearchStream(prefs, id)
                 val count = body.optJSONArray("streams")?.length() ?: 0
@@ -275,7 +279,23 @@ class HttpServer(
                     prefs.indexers().firstOrNull { it.id == indexerId }?.name
                         ?: indexerId
                 }
-                respondBytes(socket, 200, "image/png", Poster.png(indexerId, name), headOnly)
+                respondBytes(
+                    socket, 200, "image/png", Poster.png(indexerId, name),
+                    headOnly, cacheControl = "private, max-age=86400"
+                )
+            }
+
+            // Proxied preview screenshot. The id is a hash; upstream
+            // URLs and any keys/auth stay server-side. Unknown or
+            // failed images fall back to generated source art so the
+            // grid never shows a broken tile.
+            rest.size == 2 && rest[0] == "img" -> {
+                val image = ImageProxy.serve(prefs, rest[1])
+                    ?: ImageProxy.fallbackPoster(rest[1])
+                respondBytes(
+                    socket, 200, image.contentType, image.bytes,
+                    headOnly, cacheControl = "private, max-age=86400"
+                )
             }
 
             rest == listOf("search", "debug", "search") -> {
@@ -293,19 +313,22 @@ class HttpServer(
     }
 
     /**
-     * Catalog shapes:
-     *   search/catalog/series/usenet-search/search={q}.json
-     *   search/catalog/series/usenet-search.json        (no query -> empty)
+     * Catalog shapes (movie is current; series kept as an alias for
+     * clients still holding the old manifest):
+     *   search/catalog/movie/usenet-search/search={q}.json
+     *   search/catalog/movie/usenet-search.json        (no query -> empty)
      */
     private fun isSearchCatalog(rest: List<String>): Boolean {
         if (rest.size == 5) {
             return rest[0] == "search" && rest[1] == "catalog" &&
-                rest[2] == "series" && rest[3] == "usenet-search" &&
+                (rest[2] == "movie" || rest[2] == "series") &&
+                rest[3] == "usenet-search" &&
                 rest[4].endsWith(".json")
         }
         if (rest.size == 4) {
             return rest[0] == "search" && rest[1] == "catalog" &&
-                rest[2] == "series" && rest[3] == "usenet-search.json"
+                (rest[2] == "movie" || rest[2] == "series") &&
+                rest[3] == "usenet-search.json"
         }
         return false
     }
@@ -359,7 +382,8 @@ class HttpServer(
         code: Int,
         contentType: String,
         bodyBytes: ByteArray,
-        headOnly: Boolean
+        headOnly: Boolean,
+        cacheControl: String = "no-store"
     ) {
         val headers = "HTTP/1.1 $code ${reason(code)}\r\n" +
             "Content-Type: $contentType\r\n" +
@@ -367,7 +391,7 @@ class HttpServer(
             "Access-Control-Allow-Origin: *\r\n" +
             "Access-Control-Allow-Methods: GET, OPTIONS\r\n" +
             "Access-Control-Allow-Headers: *\r\n" +
-            "Cache-Control: no-store\r\n" +
+            "Cache-Control: $cacheControl\r\n" +
             "Connection: close\r\n" +
             "\r\n"
         val out = socket.getOutputStream()

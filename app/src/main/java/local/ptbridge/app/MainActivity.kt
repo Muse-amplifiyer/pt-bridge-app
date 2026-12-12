@@ -32,7 +32,7 @@ import android.widget.Toast
  * indexer keys never leave this phone except to the indexers themselves.
  *
  * Two addons are hosted: PT Bridge (source item -> NZB streams) and
- * Usenet Search (search bar -> one item per indexer -> releases).
+ * Usenet Search (search bar -> merged release grid).
  */
 class MainActivity : Activity() {
 
@@ -264,9 +264,12 @@ class MainActivity : Activity() {
             copyUrl(loopbackSearchManifestUrl(), "Usenet Search (same device)")
         }
         note(
-            "Install both. Search any title in NuVio/VyseTV and you get one " +
-                "item per indexer; open it to see that indexer's releases, " +
-                "tap a release to play it."
+            "Install both. Search any title in NuVio/VyseTV and every " +
+                "release is its own item in one grid, with a preview " +
+                "screenshot when the source provides one; tap a " +
+                "release to play it. After updating the app, restart " +
+                "the client or remove and re-add the Usenet Search " +
+                "addon once so it picks up the new layout."
         )
 
         label("Indexers", 18)
@@ -342,8 +345,8 @@ class MainActivity : Activity() {
 
         label("Easynews search", 18)
         note(
-            "Also search Easynews itself: it appears as its own item in " +
-                "search results, with direct downloads (no NZB). This is " +
+            "Also search Easynews itself: its releases join the search " +
+                "grid, with direct downloads (no NZB). This is " +
                 "separate from the provider list above — the same account " +
                 "can be in both. Credentials stay on this phone."
         )

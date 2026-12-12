@@ -10,10 +10,10 @@ Newznab indexer you add) plus, optionally, Easynews itself:
    streams (searched by that item's title) appear with the other
    sources. Two source addons are supported.
 2. **Usenet Search (local)** — standalone search, no other addon needed.
-   Search any title in NuVio/VyseTV's search bar and you get **one item
-   per source** (each indexer, plus Easynews if enabled); open it to see
-   all of that source's releases (listed like episodes), tap a release
-   and it plays.
+   Search any title in NuVio/VyseTV's search bar and every release from
+   every source (each indexer, plus Easynews if enabled) comes back as
+   its own item in one merged grid, with a preview screenshot when the
+   source provides one. Tap a release and it plays.
 
 Why a phone: NZBFinder blocks cloud/datacenter IPs, so a hosted addon
 (Cloudflare Worker, VPS) can't reach it. Running on a spare phone at home,
@@ -72,9 +72,8 @@ but category `6000` is not available on Althub; see below.)
      login — or a custom entry. Tap **Edit** on a provider to test its
      login. See [NNTP server format](#nntp-server-format) below.
    - **Easynews search** (optional) — enter your Easynews username and
-     password and switch on **Search Easynews too**. Easynews then
-     appears as its own item in search results, with direct downloads
-     (no NZB). This is separate from the NNTP provider list; the same
+     password and switch on **Search Easynews too**. Easynews releases
+     then join the search grid, with direct downloads (no NZB). This is separate from the NNTP provider list; the same
      account can be in both (search here, NZB fallback there).
      Credentials stay on this phone; playback auth travels in the
      stream's headers to your player, never in the download URL.
@@ -96,9 +95,12 @@ but category `6000` is not available on Althub; see below.)
    `…/search/manifest.json`) — no Wi-Fi address needed. A TV or
    another phone still uses the LAN address above.
 7. Use it:
-   - **Search**: type any title in the search bar → one item per source
-     (e.g. "NZBFinder: <title>", "Easynews: <title>") → open
-     it → releases listed like episodes → tap one to play.
+   - **Search**: type any title in the search bar → releases from all
+     sources in one grid (source, size and date on each item, preview
+     screenshot when the source provides one) → tap one to play.
+     **After updating the app, restart the client or remove and
+     re-add the Usenet Search addon once** so the client refreshes
+     its manifest and picks up the grid layout.
    - **Bridge**: open an item from either source addon → Usenet
      streams from every enabled indexer appear, named by indexer,
      alongside that addon's own streams.
@@ -231,9 +233,12 @@ scheme  login       hostname     port connections
   the key / indexer IP limits. Debug also reports both per-addon
   configs (`searchEnabled`/`searchCategory`/`bridgeEnabled`/
   `bridgeCategory`; the search it runs tests the Search config),
-  per-source `latencyMs`, and `lastCatalogDeadlineCutOff`. For
+  per-source `latencyMs`, and `lastCatalogDeadlineCutOff`.
+  `imageCount`/`relevantImageCount` per source say how many results
+  carried a preview screenshot (counts only, never image URLs). For
   Easynews it reports HTTP status, `rawCount` vs `parsedCount`,
-  `resultsTotal`, and a redacted `shapeHint` when a 200 response
+  `resultsTotal`, the first item's field names (`itemKeys`, names
+  only), and a redacted `shapeHint` when a 200 response
   parses to zero items.
   `/<token>/debug/movie/<item-id>.json` (or `/debug/Porn/<item-id>.json`
   for second-source items) shows the full item resolution per indexer,
@@ -252,7 +257,7 @@ scheme  login       hostname     port connections
   ids are truncated so lines stay readable, zero-stream lines carry
   the reason (e.g. `-> 0 streams (no indexer hits)`), the log text is
   selectable, and **Copy log** copies the whole log.
-- No search item for a source means it returned nothing relevant (or
+- No releases from a source means it returned nothing relevant (or
   errored / rate-limited) for that title — check its status line. A 429
   puts that indexer in a 10-minute cooldown; the others keep working.
 - **Althub shows 0 results**: category `6000` is not available on
@@ -283,7 +288,7 @@ scheme  login       hostname     port connections
   If the test passes but NuVio still errors, the string and account are
   proven good from the spare phone — check NuVio is on the same Wi-Fi
   and retry the stream (a fresh tap re-requests it).
-- Easynews item missing from search: check its status line in the app —
+- Easynews releases missing from search: check its status line in the app —
   it now shows the actual failure (login rejected, HTTP error,
   timeout, unparseable response) instead of silently omitting
   Easynews. The debug URL gives Easynews a longer 20-second budget
@@ -314,15 +319,21 @@ scheme  login       hostname     port connections
   as fallbacks.
 - Usenet Search addon: search catalog queries every Search-enabled
   indexer (its Search category, default all categories) and Easynews,
-  if enabled, with your typed title; each source with
-  relevant results becomes one series item whose episodes are its
-  releases; tapping an indexer release fetches that exact NZB (`t=get`),
-  resolves `fileIdx`, and returns the stream; tapping an Easynews
-  release returns its direct HTTPS download with auth headers.
+  if enabled, with your typed title; relevant releases from all
+  sources merge into one grid of movie items (relevance order,
+  clearly identical releases deduped, total capped with per-source
+  fairness). Each item's poster is the source's preview screenshot
+  when it provides one, fetched through the app's image proxy
+  (`/{token}/img/{id}`) so upstream URLs — which can embed keys or
+  need account auth — never reach the client; images cache in memory
+  and on disk (bounded). Releases without a screenshot get generated
+  per-source art. Tapping an indexer release fetches that exact NZB
+  (`t=get`), resolves `fileIdx`, and returns the stream; tapping an
+  Easynews release returns its direct HTTPS download with auth
+  headers.
 - Search results cached 1h per source+category+query (empty results
-  only 2 minutes), NZB classification cached 24h. Search catalog/meta
-  answer under a shared ~7s deadline. Poster art for the per-source
-  items is generated in the app.
+  only 2 minutes), NZB classification cached 24h. Search catalog
+  answers under a shared ~7s deadline.
 - Indexer keys, provider logins, Easynews credentials and your source
   addon URLs are stored only in the app's private storage on the
   spare phone.

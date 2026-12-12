@@ -10,7 +10,7 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 
 /**
- * Generated poster art for the Usenet Search addon's per-indexer items:
+ * Generated poster art for Usenet Search releases without a preview screenshot:
  * a solid color per indexer with its name on it, so the search results
  * are tellable apart at a glance. Rendered once, cached in memory.
  */
