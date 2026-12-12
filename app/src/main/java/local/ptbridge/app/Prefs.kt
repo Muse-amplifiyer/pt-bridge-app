@@ -59,7 +59,7 @@ data class Indexer(
                 category = o.optString("category", "6000"),
                 enabled = legacyEnabled,
                 // Migration defaults requested for v1.2.1: Search sees
-                // all categories, PT Bridge is adult-only. Each addon
+                // all categories, PT Bridge uses category 6000. Each addon
                 // starts with the old single enabled state.
                 searchEnabled = if (o.has("searchEnabled")) {
                     o.optBoolean("searchEnabled", legacyEnabled)
@@ -145,7 +145,7 @@ data class NntpProvider(
 }
 
 /**
- * App-private settings. Indexer keys and the PornTube base live only here,
+ * App-private settings. Indexer keys and source-addon bases live only here,
  * entered by the user in the app. Nothing secret is ever in code or logs.
  */
 class Prefs(context: Context) {
@@ -161,10 +161,15 @@ class Prefs(context: Context) {
         get() = sp.getString(KEY_NZBFINDER, "") ?: ""
         set(value) = sp.edit().putString(KEY_NZBFINDER, value).apply()
 
-    /** PornTube base: everything before "/manifest.json". */
-    var porntubeBase: String
-        get() = sp.getString(KEY_PORNTUBE_BASE, "") ?: ""
-        set(value) = sp.edit().putString(KEY_PORNTUBE_BASE, value).apply()
+    /** Source addon base: everything before "/manifest.json". */
+    var sourceBase: String
+        get() = sp.getString(KEY_SOURCE_BASE, "") ?: ""
+        set(value) = sp.edit().putString(KEY_SOURCE_BASE, value).apply()
+
+    /** Second source addon base (optional), same shape as [sourceBase]. */
+    var secondSourceBase: String
+        get() = sp.getString(KEY_SECOND_SOURCE_BASE, "") ?: ""
+        set(value) = sp.edit().putString(KEY_SECOND_SOURCE_BASE, value).apply()
 
     /**
      * Optional NNTP server in Stremio form, e.g. nntps://user:pass@host:563/5.
@@ -329,7 +334,7 @@ class Prefs(context: Context) {
         it.searchEnabled && usable(it)
     }
 
-    /** Indexers enabled for the PT Bridge (PornTube) addon. */
+    /** Indexers enabled for the PT Bridge addon. */
     fun bridgeIndexers(): List<Indexer> = indexers().filter {
         it.bridgeEnabled && usable(it)
     }
@@ -366,7 +371,10 @@ class Prefs(context: Context) {
     companion object {
         const val DEFAULT_PORT = 8977
         private const val KEY_NZBFINDER = "nzbfinder_key"
-        private const val KEY_PORNTUBE_BASE = "porntube_base"
+        // Storage key name kept from earlier versions so the saved
+        // value carries over; it is never shown in the UI.
+        private const val KEY_SOURCE_BASE = "porntube_base"
+        private const val KEY_SECOND_SOURCE_BASE = "second_source_base"
         private const val KEY_NNTP = "nntp_server"
         private const val KEY_NNTP_PROVIDERS = "nntp_providers_json"
         private const val KEY_EASYNEWS_USER = "easynews_username"
@@ -381,10 +389,11 @@ class Prefs(context: Context) {
 }
 
 /**
- * Accept the full manifest URL (https://ptube.ers.pw/<config>/manifest.json),
- * a stremio:// link, or the bare base, and return the base.
+ * Accept a source addon's full manifest URL
+ * (https://example.com/<config>/manifest.json), a stremio:// link, or
+ * the bare base, and return the base.
  */
-fun normalizePorntubeBase(input: String): String {
+fun normalizeSourceBase(input: String): String {
     var s = input.trim()
     if (s.startsWith("stremio://", ignoreCase = true)) {
         s = "https://" + s.substring("stremio://".length)

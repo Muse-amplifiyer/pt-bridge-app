@@ -12,8 +12,8 @@ import java.util.concurrent.Executors
 /**
  * Minimal HTTP/1.1 server for the two Stremio addons this app hosts:
  *
- *   /{token}/manifest.json                        PT Bridge (PornTube streams)
- *   /{token}/stream/movie/{id}.json
+ *   /{token}/manifest.json                        PT Bridge
+ *   /{token}/stream/{type}/{id}.json              type: movie or Porn
  *   /{token}/search/manifest.json                 Usenet Search (standalone)
  *   /{token}/search/catalog/series/usenet-search/search={q}.json
  *   /{token}/search/meta/series/{id}.json
@@ -151,7 +151,7 @@ class HttpServer(
                 socket, 200, "text/html",
                 "<!doctype html><html><head><title>PT Bridge</title></head><body>" +
                     "<h1>PT Bridge ${BridgeLogic.VERSION}</h1>" +
-                    "<p>Addon server is running (PornTube Usenet + Usenet Search). " +
+                    "<p>Addon server is running (Bridge + Usenet Search). " +
                     "Open the PT Bridge app on the spare phone for the manifest " +
                     "URLs to paste into NuVio/VyseTV.</p></body></html>",
                 headOnly
@@ -178,20 +178,22 @@ class HttpServer(
                 )
             }
 
-            rest.size == 3 && rest[0] == "stream" && rest[1] == "movie" &&
+            rest.size == 3 && rest[0] == "stream" &&
+                (rest[1] == "movie" || rest[1] == "Porn") &&
                 rest[2].endsWith(".json") -> {
                 val id = Uri.decode(rest[2].removeSuffix(".json"))
-                val body = BridgeLogic.handleStream(prefs, id, null)
+                val body = BridgeLogic.handleStream(prefs, rest[1], id, null)
                 val count = body.optJSONArray("streams")?.length() ?: 0
                 LogBuffer.add("stream $id -> $count streams")
                 respond(socket, 200, "application/json", body.toString(), headOnly)
             }
 
-            rest.size == 3 && rest[0] == "debug" && rest[1] == "movie" &&
+            rest.size == 3 && rest[0] == "debug" &&
+                (rest[1] == "movie" || rest[1] == "Porn") &&
                 rest[2].endsWith(".json") -> {
                 val id = Uri.decode(rest[2].removeSuffix(".json"))
                 val diag = BridgeLogic.Diag(id)
-                BridgeLogic.handleStream(prefs, id, diag)
+                BridgeLogic.handleStream(prefs, rest[1], id, diag)
                 LogBuffer.add("debug $id -> ${diag.streamsReturned} streams")
                 respond(socket, 200, "application/json", diag.toJson().toString(2), headOnly)
             }

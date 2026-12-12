@@ -18,8 +18,9 @@ import java.util.concurrent.TimeUnit
 /**
  * Addon logic for both addons this app hosts:
  *
- * 1. PT Bridge (/{token}/manifest.json) — resolves PornTube items
- *    (pt:/porndb:) to NZB streams. Ported from the Cloudflare Worker
+ * 1. PT Bridge (/{token}/manifest.json) — resolves items from the
+ *    configured source addons to NZB streams by searching Usenet for
+ *    each item's title. Ported from the Cloudflare Worker
  *    bridge (v1.7.1); running on the spare phone means indexer requests
  *    come from the home IP instead of a blocked cloud egress pool.
  *
@@ -43,10 +44,10 @@ import java.util.concurrent.TimeUnit
  */
 object BridgeLogic {
 
-    const val VERSION = "1.2.1"
+    const val VERSION = "1.3.0"
 
     // Indexers ask for a User-Agent that represents the application.
-    private const val UA_APP = "pt-bridge-app/1.2.1"
+    private const val UA_APP = "pt-bridge-app/1.3.0"
     private const val UA_BROWSER =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -79,6 +80,10 @@ object BridgeLogic {
     // Shown in the app UI so a source missing from NuVio results is
     // explainable without opening the debug URL. No secrets in text.
     private val sourceStatus = ConcurrentHashMap<String, Pair<Long, String>>()
+    // "sourceIndex|itemId" -> (timestamp, title). Source meta titles
+    // are stable; caching avoids a meta fetch on every stream request.
+    private val metaTitleCache = ConcurrentHashMap<String, Pair<Long, String>>()
+    private const val META_TITLE_CACHE_MS = 24L * 60L * 60L * 1000L // 24h
     // Last NuVio-facing search timing per source+addon, for debug.
     private val sourceTiming = ConcurrentHashMap<String, Pair<Long, Boolean>>()
 
@@ -100,7 +105,7 @@ object BridgeLogic {
      * relevant-of-raw counts. A zero with a category set gets the
      * no-category probe result folded in when debug ran one: results
      * without the category mean that category may not exist on the
-     * indexer (Althub's caps have no 6000/XXX at all) or simply has no
+     * indexer (Althub's caps have no 6000 at all) or simply has no
      * matches; zero both ways points at key/IP limits instead.
      */
     private fun outcomeStatus(
@@ -118,8 +123,9 @@ object BridgeLogic {
         rawCount == 0 && countNoCat != null && countNoCat > 0 &&
             !category.isNullOrBlank() && sourceId == "althub" ->
             "0 in category $category — $countNoCat results without " +
-                "category; Althub has no adult (6000/XXX) category, so " +
-                "clear its category or leave Althub off for adult searches"
+                "category; category $category is not available on " +
+                "this indexer, so clear its category or leave its " +
+                "PT Bridge switch off"
         rawCount == 0 && countNoCat != null && countNoCat > 0 &&
             !category.isNullOrBlank() ->
             "0 in category $category — $countNoCat results without " +
@@ -130,8 +136,9 @@ object BridgeLogic {
         rawCount == 0 && countNoCat == 0 ->
             "0 results — check key / indexer IP limits"
         rawCount == 0 && sourceId == "althub" && category?.trim() == "6000" ->
-            "0 results — Althub has no adult (6000/XXX) category; clear " +
-                "its category or leave Althub off for adult searches"
+            "0 results — category 6000 is not available on this " +
+                "indexer; clear its category or leave its PT Bridge " +
+                "switch off"
         rawCount == 0 && sourceId == "althub" ->
             "0 results — check key / indexer IP limits (Althub: 2-IP slots)"
         rawCount == 0 -> "0 results"
@@ -182,7 +189,9 @@ object BridgeLogic {
     class Diag(val id: String) {
         var hasNzbFinderKey: Boolean = false
         var enabledIndexers: Int = 0
-        var hasBase: Boolean = false
+        var hasSourceBase: Boolean = false
+        var hasSecondSourceBase: Boolean = false
+        var routedSource: String? = null
         var hasNntp: Boolean = false
         // Per-provider shape only (name/scheme/host/port/connections,
         // enabled, error) — never credentials.
@@ -203,7 +212,9 @@ object BridgeLogic {
             o.put("id", id)
             o.put("hasNzbFinderKey", hasNzbFinderKey)
             o.put("enabledIndexers", enabledIndexers)
-            o.put("hasPorntubeBase", hasBase)
+            o.put("hasSourceBase", hasSourceBase)
+            o.put("hasSecondSourceBase", hasSecondSourceBase)
+            o.put("routedSource", routedSource ?: JSONObject.NULL)
             o.put("hasNntpServer", hasNntp)
             o.put("nntpProviders", JSONArray(nntpProviders))
             o.put("metaOk", metaOk)
@@ -293,19 +304,30 @@ object BridgeLogic {
         val o = JSONObject()
         o.put("id", "local.ptbridge")
         o.put("version", VERSION)
-        o.put("name", "PornTube Usenet (local)")
+        o.put("name", "PT Bridge (local)")
         o.put(
             "description",
-            "Usenet streams for PornTube items, hosted on your spare phone. " +
-                "Add indexers and your PornTube manifest URL in the PT Bridge app."
+            "Usenet streams for items from your source addons, hosted " +
+                "on your spare phone. Add indexers and source addon " +
+                "manifest URLs in the PT Bridge app."
         )
-        o.put("logo", "https://ptube.ers.pw/ptube-logo.png")
         o.put("resources", JSONArray(listOf("stream")))
-        o.put("types", JSONArray(listOf("movie")))
-        o.put("idPrefixes", JSONArray(listOf("pt", "porndb")))
+        o.put("types", JSONArray(listOf("movie", "Porn")))
+        // First source prefixes plus second source prefixes, minus
+        // its live-stream prefixes (sc:/cb:): a Usenet title search
+        // for a live item is meaningless quota burn.
+        o.put(
+            "idPrefixes",
+            JSONArray(
+                listOf(
+                    "pt", "porndb",
+                    "jstrm:", "jstrg:", "stash:", "javstash:", "mal:",
+                    "un:", "hs:", "hmm-", "mp-", "mprd-", "mptb-", "cx-"
+                )
+            )
+        )
         o.put("catalogs", JSONArray())
         val hints = JSONObject()
-        hints.put("adult", true)
         hints.put("configurable", false)
         o.put("behaviorHints", hints)
         return o
@@ -341,37 +363,125 @@ object BridgeLogic {
         catalog.put("extra", extra)
         o.put("catalogs", JSONArray(listOf(catalog)))
         val hints = JSONObject()
-        hints.put("adult", true)
         hints.put("configurable", false)
         o.put("behaviorHints", hints)
         return o
     }
 
     // ------------------------------------------------------------------
-    // PT Bridge addon: PornTube item -> NZB streams (all indexers)
+    // PT Bridge addon: source item -> NZB streams (all indexers)
     // ------------------------------------------------------------------
 
-    fun handleStream(prefs: Prefs, id: String, diag: Diag?): JSONObject {
-        val empty = JSONObject().put("streams", JSONArray())
-        if (!id.startsWith("pt:", ignoreCase = true) &&
-            !id.startsWith("porndb:", ignoreCase = true)
+    // Item-id prefixes per source addon. "porndb:" can come from
+    // either source, so routing is by request type first (movie ->
+    // first source, Porn -> second source) with the other source as
+    // fallback when its prefixes also match the id.
+    private val FIRST_SOURCE_PREFIXES = listOf("pt:", "porndb:")
+    private val SECOND_SOURCE_PREFIXES = listOf(
+        "jstrm:", "jstrg:", "porndb:", "stash:", "javstash:", "mal:",
+        "un:", "hs:", "hmm-", "mp-", "mprd-", "mptb-", "cx-"
+    )
+
+    private data class SourceAddon(
+        val index: Int,          // 1 = source, 2 = second source
+        val label: String,       // neutral, for debug notes
+        val base: String,
+        val metaType: String,    // type segment for its meta endpoint
+        val prefixes: List<String>
+    ) {
+        fun matches(id: String): Boolean =
+            prefixes.any { id.startsWith(it, ignoreCase = true) }
+    }
+
+    /**
+     * Fetch an item's title from a source addon's meta endpoint
+     * (cached 24h). Returns null on any failure; the reason is added
+     * to [diag] notes. The base URL is never logged or reported.
+     */
+    private fun fetchSourceTitle(
+        source: SourceAddon,
+        id: String,
+        diag: Diag?
+    ): String? {
+        val cacheKey = "${source.index}|$id"
+        val cached = metaTitleCache[cacheKey]
+        if (cached != null &&
+            System.currentTimeMillis() - cached.first < META_TITLE_CACHE_MS
         ) {
-            diag?.notes?.add("id is not pt:/porndb:")
+            return cached.second
+        }
+        val metaUrl = source.base + "/meta/" + source.metaType + "/" +
+            enc(id) + ".json"
+        val metaRes = httpGet(metaUrl, UA_BROWSER, null)
+        if (metaRes.error != null) {
+            diag?.notes?.add(
+                "${source.label} meta fetch failed: ${metaRes.error}"
+            )
+            return null
+        }
+        if (metaRes.status !in 200..299) {
+            diag?.notes?.add(
+                "${source.label} meta fetch failed: HTTP ${metaRes.status} " +
+                    "(the ${source.label.lowercase()} URL in the app is " +
+                    "probably wrong — paste the full manifest URL)"
+            )
+            return null
+        }
+        val title = try {
+            val meta = JSONObject(metaRes.body).optJSONObject("meta")
+            val name = meta?.optString("name") ?: ""
+            if (name.isNotEmpty()) name else (meta?.optString("title") ?: "")
+        } catch (e: Exception) {
+            ""
+        }
+        if (title.isEmpty()) {
+            diag?.notes?.add("${source.label} meta had no name/title")
+            return null
+        }
+        metaTitleCache[cacheKey] = System.currentTimeMillis() to title
+        return title
+    }
+
+    fun handleStream(prefs: Prefs, type: String, id: String, diag: Diag?): JSONObject {
+        val empty = JSONObject().put("streams", JSONArray())
+        val first = SourceAddon(
+            1, "Source addon",
+            prefs.sourceBase.trim().trimEnd('/'), "movie",
+            FIRST_SOURCE_PREFIXES
+        )
+        val second = SourceAddon(
+            2, "Second source addon",
+            prefs.secondSourceBase.trim().trimEnd('/'), "Porn",
+            SECOND_SOURCE_PREFIXES
+        )
+        // Type-based routing: the type the client asked for decides
+        // which source is tried first; the other source is a fallback
+        // only when the id also matches its prefixes (porndb:).
+        val ordered = if (type.equals("Porn", ignoreCase = true)) {
+            listOf(second, first)
+        } else {
+            listOf(first, second)
+        }
+        val candidates = ordered.filter { it.matches(id) }
+        if (candidates.isEmpty()) {
+            diag?.notes?.add("id matches no source addon prefix")
             return empty
         }
-        val base = prefs.porntubeBase.trim().trimEnd('/')
         val servers = nntpServersList(prefs)
         val indexers = prefs.bridgeIndexers()
         if (diag != null) {
             diag.hasNzbFinderKey =
                 prefs.indexers().any { it.id == "nzbfinder" && it.apiKey.trim().isNotEmpty() }
             diag.enabledIndexers = indexers.size
-            diag.hasBase = base.isNotEmpty()
+            diag.hasSourceBase = first.base.isNotEmpty()
+            diag.hasSecondSourceBase = second.base.isNotEmpty()
             diag.hasNntp = servers.isNotEmpty()
             diag.nntpProviders = nntpProvidersDiag(prefs)
         }
-        if (base.isEmpty()) {
-            diag?.notes?.add("PornTube URL not set in the app")
+        if (candidates.all { it.base.isEmpty() }) {
+            diag?.notes?.add(
+                candidates.first().label + " URL not set in the app"
+            )
             return empty
         }
         if (indexers.isEmpty()) {
@@ -379,31 +489,21 @@ object BridgeLogic {
             return empty
         }
 
-        // 1. PornTube meta — its name IS the release filename.
-        val metaUrl = base + "/meta/movie/" + enc(id) + ".json"
-        val metaRes = httpGet(metaUrl, UA_BROWSER, null)
-        if (metaRes.error != null) {
-            diag?.notes?.add("PornTube meta fetch failed: ${metaRes.error}")
-            return empty
+        // 1. Source meta — its name is the title to search Usenet for
+        //    (a release filename or a scene-style title; cleanTitle
+        //    handles both). Try the routed source first, then the
+        //    fallback source if the id matches it too.
+        var releaseName: String? = null
+        for (source in candidates) {
+            if (source.base.isEmpty()) continue
+            releaseName = fetchSourceTitle(source, id, diag)
+            if (releaseName != null) {
+                diag?.routedSource =
+                    if (source.index == 1) "source" else "second-source"
+                break
+            }
         }
-        if (metaRes.status !in 200..299) {
-            diag?.notes?.add(
-                "PornTube meta fetch failed: HTTP ${metaRes.status} " +
-                    "(PornTube URL in the app is probably wrong — paste the full manifest URL)"
-            )
-            return empty
-        }
-        val releaseName = try {
-            val meta = JSONObject(metaRes.body).optJSONObject("meta")
-            val name = meta?.optString("name") ?: ""
-            if (name.isNotEmpty()) name else (meta?.optString("title") ?: "")
-        } catch (e: Exception) {
-            ""
-        }
-        if (releaseName.isEmpty()) {
-            diag?.notes?.add("PornTube meta had no name/title")
-            return empty
-        }
+        if (releaseName == null) return empty
         if (diag != null) {
             diag.metaOk = true
             diag.releaseName = releaseName
@@ -1322,7 +1422,7 @@ object BridgeLogic {
         q.trim().lowercase().replace(Regex("\\s+"), " ")
 
     /**
-     * Raw per-indexer test, no PornTube involved. t=caps needs no
+     * Raw per-indexer test, no source addon involved. t=caps needs no
      * credentials, so it separates "blocked/unreachable" from "key
      * problem". Output contains no secrets (counts and titles only,
      * never URLs with keys).
@@ -1382,7 +1482,7 @@ object BridgeLogic {
                 // Zero with a category set: probe once without the
                 // category. Results there separate "category doesn't
                 // exist / no matches in it" (e.g. Althub has no
-                // 6000/XXX) from key/IP-limit problems, in one paste.
+                // 6000) from key/IP-limit problems, in one paste.
                 val category = indexer.searchCategory.trim()
                 val probe = if (
                     outcome.items.isEmpty() && outcome.error == null &&
@@ -1614,7 +1714,7 @@ object BridgeLogic {
     private val FULL_DATE = Regex("^\\d{4}[-.]\\d{2}[-.]\\d{2}$")
 
     fun cleanTitle(releaseName: String): List<String> {
-        // "HouseHumpers.26.11.27.Lulu.Chu.And.Liora.Vane.Newlywed.Open.House.XXX.1080p.HEVC.x265.PRT"
+        // "Studio.26.11.27.First.Last.And.Other.Name.Scene.Title.1080p.HEVC.x265.PRT"
         var tokens = releaseName.replace('_', '.')
             .split('.')
             .map { it.trim() }

@@ -2,13 +2,13 @@
 
 An Android app that hosts **two Stremio addons** on a spare phone at home —
 no cloud service. Both run at the same time from the one app, and both
-search your Usenet indexers (NZBFinder, Usenet-Crawler, Althub for
-mainstream titles, or any Newznab indexer you add) plus, optionally,
-Easynews itself:
+search your Usenet indexers (NZBFinder, Usenet-Crawler, Althub, or any
+Newznab indexer you add) plus, optionally, Easynews itself:
 
-1. **PornTube Usenet (local)** — resolves PornTube items (`pt:` / `porndb:`
-   IDs) to NZB streams. Install it alongside your PornTube addon; open a
-   PornTube item and Usenet streams appear with the other sources.
+1. **PT Bridge (local)** — provides Usenet streams for items from your
+   source addons. Install it alongside them; open an item and Usenet
+   streams (searched by that item's title) appear with the other
+   sources. Two source addons are supported.
 2. **Usenet Search (local)** — standalone search, no other addon needed.
    Search any title in NuVio/VyseTV's search bar and you get **one item
    per source** (each indexer, plus Easynews if enabled); open it to see
@@ -19,7 +19,7 @@ Why a phone: NZBFinder blocks cloud/datacenter IPs, so a hosted addon
 (Cloudflare Worker, VPS) can't reach it. Running on a spare phone at home,
 requests to the indexers come from your home IP, which works. (Althub also
 works from home and counts against its 2-IP limit — keep it to this phone —
-but Althub has no adult category at all; see below.)
+but category `6000` is not available on Althub; see below.)
 
 ## Install / update
 
@@ -32,21 +32,30 @@ but Althub has no adult category at all; see below.)
      on the main screen. Paste each one's API key in its row, then set
      it up **per addon**: the **Search addon** sub-row (switch +
      category; default category blank = all categories) and the
-     **PT Bridge** sub-row (switch + category; default `6000` = XXX).
+     **PT Bridge** sub-row (switch + category; default `6000`).
      Then **Save settings**. Each sub-row has its own status line
      showing that addon's last outcome, so a zero in one addon never
      masks the other. Updating from an older version keeps your keys
      and URLs; both switches start from your old single switch, Search
      category starts blank, PT Bridge category starts at `6000`.
-     **Althub has no adult category** (its categories are
-     Console/Movies/Audio/PC/TV/Books — no `6000`/XXX), so its
-     PT Bridge searches return zero — leave Althub's PT Bridge switch
-     off; Search with blank category covers mainstream titles.
+     **Category `6000` is not available on Althub** (its categories
+     are Console/Movies/Audio/PC/TV/Books), so its PT Bridge searches
+     return zero — leave Althub's PT Bridge switch off; Search with
+     blank category covers other titles.
      **Add custom indexer** adds any other Newznab indexer (name, API
      URL — usually ends `/api` — key, and the same per-addon
      switches/categories). Edit changes name/URL and per-addon setup.
-   - **PornTube manifest URL** — the same PornTube addon URL you use in
-     NuVio/VyseTV. Only the PornTube addon needs it; Usenet Search doesn't.
+   - **Source addon manifest URL** — the same source addon URL you use
+     in NuVio/VyseTV. Only the Bridge addon needs it; Usenet Search
+     doesn't.
+   - **Second source addon manifest URL** (optional) — a second source
+     addon's manifest URL. The Bridge then also provides Usenet
+     streams for that addon's items, searched by each item's title.
+     The URL may carry that addon's configuration; it is stored only
+     on this phone and never logged. **After updating to v1.3.0 (or
+     after adding/changing this URL), remove and re-add the Bridge
+     addon in NuVio/VyseTV once** so the client picks up the new item
+     types it now answers for.
    - **NNTP providers** — your Usenet provider login(s), in fallback
      order (first = primary, use ↑ ↓ to reorder). Needed if you play in
      **NuVio** (it doesn't fall back to its own provider for addon
@@ -70,16 +79,17 @@ but Althub has no adult category at all; see below.)
 5. Keep the spare phone **plugged in** and on your home Wi-Fi.
 6. In **NuVio and/or VyseTV** (main phone / Fire TV, same Wi-Fi), install
    **both** manifest URLs shown in PT Bridge:
-   - `http://192.168.1.50:8977/<token>/manifest.json` (PornTube Usenet)
+   - `http://192.168.1.50:8977/<token>/manifest.json` (Bridge)
    - `http://192.168.1.50:8977/<token>/search/manifest.json` (Usenet Search)
 
    NuVio: Settings → Addons → Add. VyseTV: Settings → Addons → Add an addon.
 7. Use it:
    - **Search**: type any title in the search bar → one item per source
-     (e.g. "NZBFinder: HouseHumpers", "Easynews: HouseHumpers") → open
+     (e.g. "NZBFinder: <title>", "Easynews: <title>") → open
      it → releases listed like episodes → tap one to play.
-   - **PornTube**: open a PornTube item → Usenet streams from every enabled
-     indexer appear, named by indexer.
+   - **Bridge**: open an item from either source addon → Usenet
+     streams from every enabled indexer appear, named by indexer,
+     alongside that addon's own streams.
 
 Tip: give the spare phone a **DHCP reservation** in your router settings so
 its IP address never changes; otherwise the manifest URLs break when the IP
@@ -94,7 +104,7 @@ term overlap before you see them — no results beats wrong-title results,
 without demanding exact title equality (release names never match exactly):
 
 - Query and release title are split into terms; quality/format words
-  (`1080p`, `HEVC`, `XXX`, …) and function words (`the`, `with`,
+  (`1080p`, `HEVC`, …) and function words (`the`, `with`,
   `my`, …) are ignored, numbers kept.
 - A term matches if it appears in the title, including concatenated
   performer names both ways (`lulu chu` matches `LuluChu…`, `luluchu`
@@ -111,8 +121,8 @@ without demanding exact title equality (release names never match exactly):
   `AVI`) come before those that don't, since they're likelier to
   stream directly. A source with no relevant results doesn't appear.
 
-This applies to search results, Easynews results, and PornTube-item
-streams (against the cleaned scene title). The debug URL shows
+This applies to search results, Easynews results, and Bridge streams
+(against the cleaned item title). The debug URL shows
 `rawCount` vs `filteredCount` and sample dropped titles per source, and
 each indexer's status line in the app shows e.g. "12 relevant of 40".
 
@@ -163,13 +173,13 @@ scheme  login       hostname     port connections
 - **"Part of this release is damaged" / "packed in a way that
   doesn't allow streaming"** in NuVio: that release is RAR/ZIP-packed
   with no direct video file. The app now classifies every NZB:
-  PornTube-item streams hide packed releases when a streamable one
+  Bridge streams hide packed releases when a streamable one
   exists, and any packed stream that is shown is labelled
   `📦 packed — may not stream`. In Usenet Search, tapping a packed
   release still returns it with that label — pick a release whose
   title names a container (`MP4`/`MKV`/…) instead.
 - The app shows a **debug URL** like
-  `http://192.168.1.50:8977/<token>/search/debug/search?q=HouseHumpers`.
+  `http://192.168.1.50:8977/<token>/search/debug/search?q=example`.
   Open it in a browser: per indexer, `capsStatus: 200` plus
   `rawCount` (everything returned, up to `searchLimit: 100`) and
   `relevantCount`/`count` (what survived relevance filtering) means
@@ -187,17 +197,20 @@ scheme  login       hostname     port connections
   Easynews it reports HTTP status, `rawCount` vs `parsedCount`,
   `resultsTotal`, and a redacted `shapeHint` when a 200 response
   parses to zero items.
-  `/<token>/debug/movie/pt:prt:1164858.json` shows the full PornTube-item
-  resolution per indexer (counts and statuses only, no secrets).
+  `/<token>/debug/movie/<item-id>.json` (or `/debug/Porn/<item-id>.json`
+  for second-source items) shows the full item resolution per indexer,
+  including which source it routed to and whether each source URL is
+  configured (booleans only — counts and statuses, no secrets, no URLs).
 - **Recent requests** in the app logs every addon request.
 - No search item for a source means it returned nothing relevant (or
   errored / rate-limited) for that title — check its status line. A 429
   puts that indexer in a 10-minute cooldown; the others keep working.
-- **Althub shows 0 results**: Althub has no adult category — its caps
-  list Console/Movies/Audio/PC/TV/Books, no `6000`/XXX — so searching
-  it with category `6000` always returns 0. That is not your key and
-  not IP slots. Leave Althub off for adult searches; with its category
-  blank it only helps for mainstream titles. (Separately, Althub does
+- **Althub shows 0 results**: category `6000` is not available on
+  Althub — its caps list Console/Movies/Audio/PC/TV/Books — so
+  searching it with category `6000` always returns 0. That is not
+  your key and not IP slots. Leave Althub's PT Bridge switch off;
+  with its category blank it helps for other titles. (Separately,
+  Althub does
   limit each key to 2 IP addresses, so keep the key to this phone; if
   even blank-category searches return 0, check the key and IP slots.)
 - Streams listed but won't play in NuVio: add an **NNTP provider** in
@@ -233,10 +246,13 @@ scheme  login       hostname     port connections
 
 - Foreground service + wake/Wi-Fi locks keep the server alive; it restarts
   on boot if left running (toggle in the app).
-- PornTube addon: PornTube meta → cleaned search queries (+ studio
-  fallback) → every PT Bridge-enabled indexer searched in parallel
-  (its PT Bridge category, default `6000`) → relevance floor against
-  the scene title → rank by title match → download top NZBs and
+- Bridge addon: item ID routed by type to its source addon (movie →
+  first source, the second source's type → second source; shared ID
+  prefixes fall back to the other source) → source meta title
+  (cached 24h) → cleaned search queries (+ studio fallback) → every
+  PT Bridge-enabled indexer searched in parallel (its PT Bridge
+  category, default `6000`) → relevance floor against the item title
+  → rank by title match → download top NZBs and
   classify them (direct video file → `fileIdx`, samples skipped,
   obfuscated dominant file recognised; archive-only = packed) →
   streamable streams preferred, packed hidden or labelled → Stremio
@@ -253,8 +269,9 @@ scheme  login       hostname     port connections
   only 2 minutes), NZB classification cached 24h. Search catalog/meta
   answer under a shared ~7s deadline. Poster art for the per-source
   items is generated in the app.
-- Indexer keys, provider logins, Easynews credentials and your PornTube
-  URL are stored only in the app's private storage on the spare phone.
+- Indexer keys, provider logins, Easynews credentials and your source
+  addon URLs are stored only in the app's private storage on the
+  spare phone.
   Keys are sent only to their own indexer. Nothing is logged with secrets.
 - Pure Kotlin, platform APIs only, no third-party dependencies.
   minSdk 26, targetSdk 34. One universal APK (no native libraries).

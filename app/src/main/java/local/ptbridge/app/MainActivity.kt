@@ -31,7 +31,7 @@ import android.widget.Toast
  * Settings + status screen. Everything is entered here by the user;
  * indexer keys never leave this phone except to the indexers themselves.
  *
- * Two addons are hosted: PT Bridge (PornTube item -> NZB streams) and
+ * Two addons are hosted: PT Bridge (source item -> NZB streams) and
  * Usenet Search (search bar -> one item per indexer -> releases).
  */
 class MainActivity : Activity() {
@@ -52,7 +52,8 @@ class MainActivity : Activity() {
     private val indexerSearchStatusTexts = HashMap<String, TextView>()
     private val indexerBridgeStatusTexts = HashMap<String, TextView>()
     private lateinit var mainScroll: ScrollView
-    private lateinit var porntubeField: EditText
+    private lateinit var sourceField: EditText
+    private lateinit var secondSourceField: EditText
     private lateinit var easynewsUserField: EditText
     private lateinit var easynewsPassField: EditText
     private lateinit var easynewsSwitch: Switch
@@ -218,14 +219,15 @@ class MainActivity : Activity() {
 
         note(
             "Hosts two addons on this phone for NuVio/VyseTV on your Wi-Fi: " +
-                "PornTube Usenet streams, and Usenet Search (search any title, " +
+                "the Bridge (Usenet streams for items from your source " +
+                "addons), and Usenet Search (search any title, " +
                 "one result per indexer, plus Easynews if you enable it). " +
                 "Indexers are searched from your home IP — no cloud service. " +
                 "Results are relevance-filtered: wrong-title matches are " +
                 "dropped rather than shown."
         )
 
-        label("PT Bridge addon (PornTube streams) — paste into NuVio/VyseTV Addons")
+        label("Bridge addon — paste into NuVio/VyseTV Addons")
         bridgeUrlText = urlText()
         button("Copy PT Bridge manifest URL", 8) { copyUrl(bridgeManifestUrl(), "PT Bridge") }
 
@@ -244,11 +246,12 @@ class MainActivity : Activity() {
         note(
             "Each indexer is configured per addon: Search addon " +
                 "(default category blank = all categories) and PT Bridge " +
-                "(default category 6000 = XXX). Paste the API key, set " +
+                "(default category 6000). Paste the API key, set " +
                 "each addon's switch/category, Save settings. Status " +
                 "lines show each addon's last outcome separately. " +
-                "Althub has no adult category, so its PT Bridge searches " +
-                "return zero — leave Althub's PT Bridge switch off."
+                "Category 6000 is not available on Althub, so its " +
+                "PT Bridge searches return zero — leave Althub's " +
+                "PT Bridge switch off."
         )
         indexerListLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -256,13 +259,31 @@ class MainActivity : Activity() {
         add(indexerListLayout, 6)
         button("Add custom indexer", 8) { showIndexerDialog(null) }
 
-        label("PornTube manifest URL", 18)
-        porntubeField = field(
-            "https://ptube.ers.pw/…/manifest.json",
+        label("Source addon manifest URL", 18)
+        sourceField = field(
+            "https://example.com/…/manifest.json",
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI or
                 InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         )
-        note("The same PornTube addon URL you use in NuVio/VyseTV. Only the PT Bridge addon needs it.")
+        note(
+            "The same source addon URL you use in NuVio/VyseTV. " +
+                "Only the Bridge addon needs it."
+        )
+
+        label("Second source addon manifest URL", 18)
+        secondSourceField = field(
+            "https://example.com/…/manifest.json",
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI or
+                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        )
+        note(
+            "Optional. Paste a second source addon's manifest URL " +
+                "and the Bridge will also provide Usenet streams for " +
+                "its items, searched by each item's title. After " +
+                "adding or changing this, remove and re-add the " +
+                "Bridge addon in NuVio/VyseTV once so it picks up " +
+                "the new item types. The URL stays on this phone."
+        )
 
         label("NNTP providers (fallback order)", 18)
         note(
@@ -559,10 +580,10 @@ class MainActivity : Activity() {
 
             if (indexer.id == "althub") {
                 val althubNote = TextView(this).apply {
-                    text = "Althub has no adult (6000/XXX) category — " +
-                        "its PT Bridge searches return zero; leave that " +
-                        "switch off. Search with blank category covers " +
-                        "mainstream titles only."
+                    text = "Category 6000 is not available on this " +
+                        "indexer — its PT Bridge searches return zero; " +
+                        "leave that switch off. Search with blank " +
+                        "category covers other titles."
                     textSize = 12f
                     alpha = 0.8f
                 }
@@ -731,9 +752,9 @@ class MainActivity : Activity() {
         layout.addView(searchSwitch)
         dialogLabel(
             if (existing?.id == "althub") {
-                "PT Bridge category (Althub has no 6000/XXX category)"
+                "PT Bridge category (6000 not available on this indexer)"
             } else {
-                "PT Bridge category (6000 = XXX)"
+                "PT Bridge category"
             }
         )
         val bridgeCategoryField = dialogField(
@@ -1095,8 +1116,12 @@ class MainActivity : Activity() {
     // ------------------------------------------------------------------
 
     private fun loadSettings() {
-        val base = prefs.porntubeBase
-        porntubeField.setText(if (base.isEmpty()) "" else "$base/manifest.json")
+        val base = prefs.sourceBase
+        sourceField.setText(if (base.isEmpty()) "" else "$base/manifest.json")
+        val secondBase = prefs.secondSourceBase
+        secondSourceField.setText(
+            if (secondBase.isEmpty()) "" else "$secondBase/manifest.json"
+        )
         easynewsUserField.setText(prefs.easynewsUsername)
         easynewsPassField.setText(prefs.easynewsPassword)
         easynewsSwitch.isChecked = prefs.easynewsEnabled
@@ -1108,7 +1133,9 @@ class MainActivity : Activity() {
         // Inline indexer key/category fields are the editors now.
         saveInlineIndexerFields()
 
-        prefs.porntubeBase = normalizePorntubeBase(porntubeField.text.toString())
+        prefs.sourceBase = normalizeSourceBase(sourceField.text.toString())
+        prefs.secondSourceBase =
+            normalizeSourceBase(secondSourceField.text.toString())
 
         prefs.easynewsUsername = easynewsUserField.text.toString().trim()
         prefs.easynewsPassword = easynewsPassField.text.toString().trim()
@@ -1222,7 +1249,7 @@ class MainActivity : Activity() {
         setTextIfChanged(
             debugUrlText,
             if (ip != null) {
-                "http://$ip:$port/${prefs.token()}/search/debug/search?q=HouseHumpers"
+                "http://$ip:$port/${prefs.token()}/search/debug/search?q=example"
             } else {
                 "—"
             }
