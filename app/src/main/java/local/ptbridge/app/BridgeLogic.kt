@@ -5,53 +5,72 @@ import org.json.JSONObject
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.text.SimpleDateFormat
+import java.util.Base64
+import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /**
- * Stream resolution, ported from the Cloudflare Worker bridge (v1.7.1)
- * and adapted to NZBFinder. The difference that matters: this runs on the
- * spare phone, so requests to NZBFinder come from the home IP instead of a
- * blocked cloud egress pool.
+ * Addon logic for both addons this app hosts:
  *
- * Flow: PornTube meta (its name is the release filename) -> clean into
- * search queries -> NZBFinder Newznab search (t=search, cat=6000,
- * apikey=...) -> rank by scene-title word match -> download top NZBs and
- * parse out fileIdx (index of the largest video file) -> Stremio NZB
- * streams. NEVER emits fileMustInclude.
+ * 1. PT Bridge (/{token}/manifest.json) — resolves PornTube items
+ *    (pt:/porndb:) to NZB streams. Ported from the Cloudflare Worker
+ *    bridge (v1.7.1); running on the spare phone means indexer requests
+ *    come from the home IP instead of a blocked cloud egress pool.
+ *
+ * 2. Usenet Search (/{token}/search/manifest.json) — standalone search:
+ *    the client's search bar queries a search catalog here, every enabled
+ *    indexer is searched, and results come back as ONE series item per
+ *    indexer whose "episodes" are that indexer's releases. Tapping a
+ *    release requests its stream: the exact NZB, fileIdx resolved.
+ *
+ * Streams NEVER carry fileMustInclude. `servers` is only sent when the
+ * user entered an NNTP server (VyseTV falls back to its own provider;
+ * NuVio does not, so NuVio playback needs it filled in).
  */
 object BridgeLogic {
 
-    const val VERSION = "1.0.0"
+    const val VERSION = "1.1.0"
 
-    private const val NZBFINDER_API = "https://nzbfinder.ws/api"
-
-    // NZBFinder's docs ask for a User-Agent that represents the application.
-    private const val UA_APP = "pt-bridge-app/1.0"
+    // Indexers ask for a User-Agent that represents the application.
+    private const val UA_APP = "pt-bridge-app/1.1"
     private const val UA_BROWSER =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
-    private const val MAX_RESULTS = 5
+    private const val MAX_PER_INDEXER = 5
+    private const val MAX_STREAMS = 12
+    private const val SEARCH_LIMIT = 100
     private const val SEARCH_CACHE_MS = 60L * 60L * 1000L        // 1h
     private const val NZB_FILE_CACHE_MS = 24L * 60L * 60L * 1000L // 24h
+    private const val RATE_LIMIT_COOLDOWN_MS = 10L * 60L * 1000L // 10m
     private const val MAX_BODY_BYTES = 8 * 1024 * 1024
 
-    // query -> (timestamp, xml). In-memory only; keys never leave the phone.
-    private val searchCache = ConcurrentHashMap<String, Pair<Long, String>>()
+    // "indexerId|category|normalized query" -> (timestamp, items).
+    // In-memory only; nzbUrls inside contain keys and never leave the phone.
+    private val searchCache = ConcurrentHashMap<String, Pair<Long, List<NzbItem>>>()
     // nzbUrl -> (timestamp, resolved file). NZBs are immutable.
     private val nzbFileCache = ConcurrentHashMap<String, Pair<Long, NzbFile>>()
+    // indexerId -> epoch ms until which the indexer is skipped (429 seen).
+    private val rateLimitedUntil = ConcurrentHashMap<String, Long>()
+    // "indexerId|guid" (or enclosure URL) -> item, for stream title/size.
+    private val itemByRef = ConcurrentHashMap<String, NzbItem>()
 
-    private val resolvePool = Executors.newFixedThreadPool(MAX_RESULTS)
+    private val ioPool = Executors.newCachedThreadPool()
+    private val resolvePool = Executors.newFixedThreadPool(MAX_STREAMS)
 
     data class NzbItem(
         val title: String,
+        val guid: String,
         val nzbUrl: String,
         val size: Long,
-        val pubDate: String
+        val pubDate: String,
+        val category: String
     )
 
     data class NzbFile(
@@ -60,17 +79,23 @@ object BridgeLogic {
         val size: Long
     )
 
+    data class SearchOutcome(
+        val items: List<NzbItem>,
+        val status: Int,
+        val error: String?,
+        val rateLimited: Boolean
+    )
+
     /** Diagnostics for /debug endpoints. Booleans, counts, statuses — no secrets. */
     class Diag(val id: String) {
-        var hasKey: Boolean = false
+        var hasNzbFinderKey: Boolean = false
+        var enabledIndexers: Int = 0
         var hasBase: Boolean = false
         var hasNntp: Boolean = false
         var metaOk: Boolean = false
         var releaseName: String? = null
         var queries: List<String> = emptyList()
-        val perQuery = LinkedHashMap<String, Int>()
-        val indexerStatus = LinkedHashMap<String, Int>()
-        var indexerError: String? = null
+        val perIndexer = LinkedHashMap<String, JSONObject>()
         var itemsFound: Int = 0
         var streamsReturned: Int = 0
         var streamsWithFileIdx: Int = 0
@@ -81,15 +106,16 @@ object BridgeLogic {
             val o = JSONObject()
             o.put("version", VERSION)
             o.put("id", id)
-            o.put("hasNzbFinderKey", hasKey)
+            o.put("hasNzbFinderKey", hasNzbFinderKey)
+            o.put("enabledIndexers", enabledIndexers)
             o.put("hasPorntubeBase", hasBase)
             o.put("hasNntpServer", hasNntp)
             o.put("metaOk", metaOk)
             releaseName?.let { o.put("releaseName", it) }
             o.put("queries", JSONArray(queries))
-            o.put("perQuery", JSONObject(perQuery as Map<*, *>))
-            o.put("indexerStatus", JSONObject(indexerStatus as Map<*, *>))
-            indexerError?.let { o.put("indexerError", it) }
+            val per = JSONObject()
+            for ((name, info) in perIndexer) per.put(name, info)
+            o.put("perIndexer", per)
             o.put("itemsFound", itemsFound)
             o.put("streamsReturned", streamsReturned)
             o.put("streamsWithFileIdx", streamsWithFileIdx)
@@ -99,6 +125,10 @@ object BridgeLogic {
         }
     }
 
+    // ------------------------------------------------------------------
+    // Manifests
+    // ------------------------------------------------------------------
+
     fun manifestJson(): JSONObject {
         val o = JSONObject()
         o.put("id", "local.ptbridge")
@@ -106,8 +136,8 @@ object BridgeLogic {
         o.put("name", "PornTube Usenet (local)")
         o.put(
             "description",
-            "Usenet (NZBFinder) streams for PornTube items, hosted on your spare phone. " +
-                "Enter your NZBFinder key and PornTube manifest URL in the PT Bridge app."
+            "Usenet streams for PornTube items, hosted on your spare phone. " +
+                "Add indexers and your PornTube manifest URL in the PT Bridge app."
         )
         o.put("logo", "https://ptube.ers.pw/ptube-logo.png")
         o.put("resources", JSONArray(listOf("stream")))
@@ -121,6 +151,45 @@ object BridgeLogic {
         return o
     }
 
+    fun searchManifestJson(host: String?, token: String): JSONObject {
+        val o = JSONObject()
+        o.put("id", "local.ptsearch")
+        o.put("version", VERSION)
+        o.put("name", "Usenet Search (local)")
+        o.put(
+            "description",
+            "Search your Usenet indexers straight from the search bar. " +
+                "One result per indexer; open it to see that indexer's releases. " +
+                "Hosted on your spare phone — add indexers in the PT Bridge app."
+        )
+        if (!host.isNullOrEmpty()) {
+            o.put("logo", "http://$host/$token/search/poster/nzbfinder.png")
+        }
+        o.put("resources", JSONArray(listOf("catalog", "meta", "stream")))
+        o.put("types", JSONArray(listOf("series")))
+        o.put("idPrefixes", JSONArray(listOf("ptsearch")))
+        val extra = JSONArray()
+        val searchExtra = JSONObject()
+        searchExtra.put("name", "search")
+        searchExtra.put("isRequired", true)
+        extra.put(searchExtra)
+        val catalog = JSONObject()
+        catalog.put("type", "series")
+        catalog.put("id", "usenet-search")
+        catalog.put("name", "Usenet Indexers")
+        catalog.put("extra", extra)
+        o.put("catalogs", JSONArray(listOf(catalog)))
+        val hints = JSONObject()
+        hints.put("adult", true)
+        hints.put("configurable", false)
+        o.put("behaviorHints", hints)
+        return o
+    }
+
+    // ------------------------------------------------------------------
+    // PT Bridge addon: PornTube item -> NZB streams (all indexers)
+    // ------------------------------------------------------------------
+
     fun handleStream(prefs: Prefs, id: String, diag: Diag?): JSONObject {
         val empty = JSONObject().put("streams", JSONArray())
         if (!id.startsWith("pt:", ignoreCase = true) &&
@@ -129,16 +198,22 @@ object BridgeLogic {
             diag?.notes?.add("id is not pt:/porndb:")
             return empty
         }
-        val apiKey = prefs.nzbFinderKey.trim()
         val base = prefs.porntubeBase.trim().trimEnd('/')
         val nntp = prefs.nntpServer.trim()
+        val indexers = prefs.enabledIndexers()
         if (diag != null) {
-            diag.hasKey = apiKey.isNotEmpty()
+            diag.hasNzbFinderKey =
+                prefs.indexers().any { it.id == "nzbfinder" && it.apiKey.trim().isNotEmpty() }
+            diag.enabledIndexers = indexers.size
             diag.hasBase = base.isNotEmpty()
             diag.hasNntp = nntp.isNotEmpty()
         }
-        if (apiKey.isEmpty() || base.isEmpty()) {
-            diag?.notes?.add("NZBFinder key or PornTube URL not set in the app")
+        if (base.isEmpty()) {
+            diag?.notes?.add("PornTube URL not set in the app")
+            return empty
+        }
+        if (indexers.isEmpty()) {
+            diag?.notes?.add("No enabled indexer with an API key in the app")
             return empty
         }
 
@@ -172,9 +247,9 @@ object BridgeLogic {
             diag.releaseName = releaseName
         }
 
-        // 2. Clean filename -> query candidates, most specific first,
-        //    stop at first hits, then a studio-only fallback kept only
-        //    if its items actually match the scene title.
+        // 2. Clean filename -> query candidates, most specific first.
+        //    Each indexer tries them in order, stops at first hits, then a
+        //    studio-only fallback kept only if items match the scene title.
         val queries = cleanTitle(releaseName)
         diag?.queries = queries
         val studio = queries.firstOrNull()?.split(' ')?.firstOrNull() ?: ""
@@ -193,59 +268,87 @@ object BridgeLogic {
         val allQueries = queries.toMutableList()
         if (studio.isNotEmpty() && studio !in allQueries) allQueries.add(studio)
 
-        val seen = HashSet<String>()
-        var found: List<NzbItem> = emptyList()
-        for (q in allQueries) {
-            val cacheKey = q + "|" + apiKey.hashCode()
-            var xml: String? = null
-            val cached = searchCache[cacheKey]
-            if (cached != null && System.currentTimeMillis() - cached.first < SEARCH_CACHE_MS) {
-                xml = cached.second
-            } else {
-                // apikey=... per NZBFinder's own docs (api_token was a wrong turn).
-                val url = NZBFINDER_API + "?t=search&q=" + enc(q) +
-                    "&cat=6000&apikey=" + enc(apiKey) + "&limit=50"
-                val res = httpGet(url, UA_APP, "application/xml, text/xml, */*")
-                if (res.error != null) {
-                    diag?.notes?.add("NZBFinder search failed for \"$q\": ${res.error}")
-                    continue
+        // 3. Query every enabled indexer in parallel.
+        data class Scored(val indexer: Indexer, val item: NzbItem, val score: Int)
+        data class IndexerRun(
+            val indexer: Indexer,
+            val scored: List<Scored>,
+            val info: JSONObject,
+            val itemsFound: Int
+        )
+
+        val futures = indexers.map { indexer ->
+            ioPool.submit(object : Callable<IndexerRun> {
+                override fun call(): IndexerRun {
+                    val info = JSONObject()
+                    val perQuery = JSONObject()
+                    var error: String? = null
+                    var foundCount = 0
+                    val seen = HashSet<String>()
+                    var found: List<NzbItem> = emptyList()
+                    for (q in allQueries) {
+                        val outcome = searchIndexer(indexer, q)
+                        if (outcome.error != null && error == null) error = outcome.error
+                        var items = outcome.items.filter { seen.add(it.nzbUrl) }
+                        perQuery.put(q, items.size)
+                        foundCount += items.size
+                        if (q == studio) {
+                            items = items.filter { scoreItem(it.title) >= 2 }
+                        }
+                        if (items.isNotEmpty()) {
+                            found = items
+                            break
+                        }
+                        if (outcome.rateLimited) break
+                    }
+                    info.put("perQuery", perQuery)
+                    info.put("error", error ?: JSONObject.NULL)
+                    val scored = found
+                        .map { Scored(indexer, it, scoreItem(it.title)) }
+                        .sortedWith(
+                            compareByDescending<Scored> { it.score }
+                                .thenByDescending { it.item.size }
+                        )
+                        .take(MAX_PER_INDEXER)
+                    info.put("streams", scored.size)
+                    return IndexerRun(indexer, scored, info, foundCount)
                 }
-                diag?.indexerStatus?.put(q, res.status)
-                if (res.status == 429) {
-                    // Rate limited: stop immediately, retrying makes it worse.
-                    diag?.notes?.add("NZBFinder returned 429 (rate limited)")
-                    return empty
-                }
-                if (res.status !in 200..299) continue
-                xml = res.body
-                searchCache[cacheKey] = System.currentTimeMillis() to res.body
-            }
-            val xmlText = xml ?: continue
-            // Newznab reports errors as HTTP 200 with an <error> element.
-            val err = parseNewznabError(xmlText)
-            if (err != null && diag != null && diag.indexerError == null) {
-                diag.indexerError = err
-            }
-            var items = parseNewznabXml(xmlText).filter { seen.add(it.nzbUrl) }
-            diag?.perQuery?.put(q, items.size)
-            if (diag != null) diag.itemsFound += items.size
-            if (q == studio) {
-                items = items.filter { scoreItem(it.title) >= 2 }
-            }
-            if (items.isNotEmpty()) {
-                found = items.sortedByDescending { scoreItem(it.title) }
-                break
+            })
+        }
+        val runs = futures.map { f ->
+            try {
+                f.get(60, TimeUnit.SECONDS)
+            } catch (e: Exception) {
+                null
             }
         }
 
-        // 3. Resolve the video file inside each NZB (fileIdx), in parallel.
-        val chosen = found.take(MAX_RESULTS)
-        val futures = chosen.map { item ->
+        val merged = mutableListOf<Scored>()
+        val seenMerged = HashSet<String>()
+        for (run in runs) {
+            if (run == null) continue
+            diag?.perIndexer?.put(run.indexer.name, run.info)
+            if (diag != null) diag.itemsFound += run.itemsFound
+            for (s in run.scored) {
+                val key = s.indexer.id + "|" +
+                    s.item.guid.ifEmpty { s.item.nzbUrl }
+                if (seenMerged.add(key)) merged.add(s)
+            }
+        }
+        val chosen = merged
+            .sortedWith(
+                compareByDescending<Scored> { it.score }
+                    .thenByDescending { it.item.size }
+            )
+            .take(MAX_STREAMS)
+
+        // 4. Resolve the video file inside each NZB (fileIdx), in parallel.
+        val resolveFutures = chosen.map { s ->
             resolvePool.submit(object : Callable<NzbFile?> {
-                override fun call(): NzbFile? = resolveNzbFile(item.nzbUrl)
+                override fun call(): NzbFile? = resolveNzbFile(s.item.nzbUrl)
             })
         }
-        val resolved = futures.map { f ->
+        val resolved = resolveFutures.map { f ->
             try {
                 f.get(35, TimeUnit.SECONDS)
             } catch (e: Exception) {
@@ -256,30 +359,16 @@ object BridgeLogic {
         val streams = JSONArray()
         var withFileIdx = 0
         var withServers = 0
-        chosen.forEachIndexed { i, item ->
-            val res = resolutionOf(item.title)
-            val file = resolved[i]
-            val stream = JSONObject()
-            stream.put("name", "PT Usenet" + if (res.isNotEmpty()) " $res" else "")
-            val sizeLine = if (item.size > 0) "\n📦 " + fmtSize(item.size) else ""
-            val dateLine = if (item.pubDate.isNotEmpty()) "\n📅 " + item.pubDate else ""
-            stream.put("title", item.title + sizeLine + dateLine)
-            stream.put("description", item.title + sizeLine)
-            stream.put("nzbUrl", item.nzbUrl)
-            if (file != null) {
-                stream.put("fileIdx", file.index)
-                val hints = JSONObject()
-                hints.put("filename", file.name)
-                hints.put("videoSize", file.size)
-                stream.put("behaviorHints", hints)
-                withFileIdx++
-            }
-            // VyseTV falls back to its own configured provider when servers
-            // is absent, so only send it if the user entered one.
-            if (nntp.isNotEmpty()) {
-                stream.put("servers", JSONArray(listOf(nntp)))
-                withServers++
-            }
+        chosen.forEachIndexed { i, s ->
+            val stream = streamJson(
+                name = s.indexer.name,
+                item = s.item,
+                nzbUrl = s.item.nzbUrl,
+                file = resolved[i],
+                nntp = nntp
+            )
+            if (resolved[i] != null) withFileIdx++
+            if (nntp.isNotEmpty()) withServers++
             streams.put(stream)
         }
         if (diag != null) {
@@ -288,7 +377,7 @@ object BridgeLogic {
             diag.streamsWithServers = withServers
             if (streams.length() == 0) {
                 diag.notes.add(
-                    "NZBFinder returned no items for any query " +
+                    "No indexer returned items for any query " +
                         "(scene may not be indexed, or not under these words)"
                 )
             }
@@ -296,40 +385,322 @@ object BridgeLogic {
         return JSONObject().put("streams", streams)
     }
 
+    /** One Stremio NZB stream object. Never emits fileMustInclude. */
+    private fun streamJson(
+        name: String,
+        item: NzbItem?,
+        nzbUrl: String,
+        file: NzbFile?,
+        nntp: String,
+        fallbackTitle: String = ""
+    ): JSONObject {
+        val title = item?.title?.ifEmpty { fallbackTitle } ?: fallbackTitle
+        val res = resolutionOf(title)
+        val stream = JSONObject()
+        stream.put("name", name + if (res.isNotEmpty()) " $res" else "")
+        val sizeLine = if (item != null && item.size > 0) "\n📦 " + fmtSize(item.size) else ""
+        val dateLine = if (item != null && item.pubDate.isNotEmpty()) {
+            "\n📅 " + item.pubDate
+        } else {
+            ""
+        }
+        stream.put("title", title + sizeLine + dateLine)
+        stream.put("description", title + sizeLine)
+        stream.put("nzbUrl", nzbUrl)
+        if (file != null) {
+            stream.put("fileIdx", file.index)
+            val hints = JSONObject()
+            hints.put("filename", file.name)
+            hints.put("videoSize", file.size)
+            stream.put("behaviorHints", hints)
+        }
+        // VyseTV falls back to its own configured provider when servers is
+        // absent; NuVio does not, so send it whenever the user entered one.
+        if (nntp.isNotEmpty()) {
+            stream.put("servers", JSONArray(listOf(nntp)))
+        }
+        return stream
+    }
+
+    // ------------------------------------------------------------------
+    // Usenet Search addon: search bar -> one series item per indexer,
+    // its episodes are the releases, tapping one plays that exact NZB.
+    // ------------------------------------------------------------------
+
+    fun handleSearchCatalog(
+        prefs: Prefs,
+        query: String,
+        host: String?,
+        token: String
+    ): JSONObject {
+        val metas = JSONArray()
+        val q = query.trim()
+        if (q.isEmpty()) return JSONObject().put("metas", metas)
+        val indexers = prefs.enabledIndexers()
+        if (indexers.isEmpty()) return JSONObject().put("metas", metas)
+
+        val futures = indexers.map { indexer ->
+            ioPool.submit(object : Callable<SearchOutcome> {
+                override fun call(): SearchOutcome = searchIndexer(indexer, q)
+            })
+        }
+        // Collect in indexer-list order so the rows are stable.
+        indexers.forEachIndexed { i, indexer ->
+            val outcome = try {
+                futures[i].get(15, TimeUnit.SECONDS)
+            } catch (e: Exception) {
+                null
+            }
+            if (outcome == null || outcome.items.isEmpty()) {
+                LogBuffer.add(
+                    "search catalog ${indexer.name}: " +
+                        (outcome?.error ?: "timeout/no results")
+                )
+                return@forEachIndexed
+            }
+            val meta = JSONObject()
+            meta.put("id", "ptsearch:${indexer.id}:${b64url(q)}")
+            meta.put("type", "series")
+            meta.put("name", "${indexer.name}: $q")
+            if (!host.isNullOrEmpty()) {
+                meta.put("poster", "http://$host/$token/search/poster/${indexer.id}.png")
+            }
+            meta.put(
+                "description",
+                "${outcome.items.size} results for '$q' on ${indexer.name}. " +
+                    "Open to see the releases; tap one to play it."
+            )
+            metas.put(meta)
+        }
+        return JSONObject().put("metas", metas)
+    }
+
+    fun handleSearchMeta(
+        prefs: Prefs,
+        id: String,
+        host: String?,
+        token: String
+    ): JSONObject {
+        val parsed = parseSearchId(id)
+        val indexer = parsed?.let { (indexerId, _) ->
+            prefs.indexers().firstOrNull { it.id == indexerId }
+        }
+        val query = parsed?.second ?: ""
+        val name = if (indexer != null) "${indexer.name}: $query" else query
+
+        val meta = JSONObject()
+        meta.put("id", id)
+        meta.put("type", "series")
+        meta.put("name", name)
+        if (indexer != null && !host.isNullOrEmpty()) {
+            meta.put("poster", "http://$host/$token/search/poster/${indexer.id}.png")
+        }
+
+        val videos = JSONArray()
+        if (indexer != null && indexer.apiKey.trim().isNotEmpty() && query.isNotEmpty()) {
+            val outcome = searchIndexer(indexer, query)
+            meta.put(
+                "description",
+                "${outcome.items.size} results for '$query' on ${indexer.name}." +
+                    (outcome.error?.let { " ($it)" } ?: "")
+            )
+            outcome.items.take(SEARCH_LIMIT).forEachIndexed { i, item ->
+                val video = JSONObject()
+                val payload = if (item.guid.isNotEmpty()) {
+                    "g:" + item.guid
+                } else {
+                    "u:" + item.nzbUrl
+                }
+                video.put("id", "ptsearch:${indexer.id}:rel:${b64url(payload)}")
+                video.put("title", item.title)
+                video.put("season", 1)
+                video.put("episode", i + 1)
+                pubDateToIso(item.pubDate)?.let { video.put("released", it) }
+                val overviewParts = mutableListOf<String>()
+                if (item.size > 0) overviewParts.add(fmtSize(item.size))
+                if (item.category.isNotEmpty()) overviewParts.add(item.category)
+                if (overviewParts.isNotEmpty()) {
+                    video.put("overview", overviewParts.joinToString(" · "))
+                }
+                videos.put(video)
+            }
+        } else {
+            meta.put("description", "Indexer not configured in the PT Bridge app.")
+        }
+        meta.put("videos", videos)
+        return JSONObject().put("meta", meta)
+    }
+
+    fun handleSearchStream(prefs: Prefs, videoId: String): JSONObject {
+        val empty = JSONObject().put("streams", JSONArray())
+        val parts = videoId.split(':')
+        if (parts.size != 4 || parts[0] != "ptsearch" || parts[2] != "rel") return empty
+        val indexer = prefs.indexers().firstOrNull { it.id == parts[1] } ?: return empty
+        if (indexer.apiKey.trim().isEmpty()) return empty
+        val payload = unb64url(parts[3]) ?: return empty
+
+        val nzbUrl: String
+        val refKey: String
+        val fallbackTitle: String
+        when {
+            payload.startsWith("g:") -> {
+                val guid = payload.substring(2)
+                if (guid.isEmpty()) return empty
+                nzbUrl = indexer.apiUrl.trim().trimEnd('/') +
+                    "?t=get&id=" + enc(guid) + "&apikey=" + enc(indexer.apiKey.trim())
+                refKey = indexer.id + "|" + guid
+                fallbackTitle = guid
+            }
+            payload.startsWith("u:") -> {
+                nzbUrl = payload.substring(2)
+                if (!nzbUrl.startsWith("http")) return empty
+                refKey = indexer.id + "|" + nzbUrl
+                fallbackTitle = "Usenet release"
+            }
+            else -> return empty
+        }
+
+        val item = itemByRef[refKey]
+        val file = resolveNzbFile(nzbUrl)
+        val stream = streamJson(
+            name = indexer.name,
+            item = item,
+            nzbUrl = nzbUrl,
+            file = file,
+            nntp = prefs.nntpServer.trim(),
+            fallbackTitle = fallbackTitle
+        )
+        return JSONObject().put("streams", JSONArray(listOf(stream)))
+    }
+
+    /** "ptsearch:{indexerId}:{base64url(query)}" -> (indexerId, query). */
+    private fun parseSearchId(id: String): Pair<String, String>? {
+        val parts = id.split(':')
+        if (parts.size != 3 || parts[0] != "ptsearch") return null
+        val query = unb64url(parts[2]) ?: return null
+        return parts[1] to query
+    }
+
+    private fun b64url(s: String): String =
+        Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(s.toByteArray(Charsets.UTF_8))
+
+    private fun unb64url(s: String): String? = try {
+        String(Base64.getUrlDecoder().decode(s), Charsets.UTF_8)
+    } catch (e: Exception) {
+        null
+    }
+
+    // ------------------------------------------------------------------
+    // Indexer search (shared by both addons)
+    // ------------------------------------------------------------------
+
     /**
-     * Raw NZBFinder test, no PornTube involved. t=caps needs no credentials,
-     * so it separates "blocked/unreachable" from "key problem".
-     * Output contains no secrets (titles only).
+     * One Newznab search against one indexer, cached 1h. A 429 puts the
+     * indexer in a 10-minute cooldown instead of hammering it. apikey=
+     * per the indexers' own docs (api_token was a wrong turn).
+     */
+    fun searchIndexer(indexer: Indexer, query: String): SearchOutcome {
+        val category = indexer.category.trim()
+        val cacheKey = indexer.id + "|" + category + "|" + normalizeQuery(query)
+        val cached = searchCache[cacheKey]
+        if (cached != null && System.currentTimeMillis() - cached.first < SEARCH_CACHE_MS) {
+            return SearchOutcome(cached.second, 200, null, false)
+        }
+        val cooldownUntil = rateLimitedUntil[indexer.id] ?: 0L
+        if (System.currentTimeMillis() < cooldownUntil) {
+            return SearchOutcome(emptyList(), 429, "rate limited (cooling down)", true)
+        }
+        val url = indexer.apiUrl.trim().trimEnd('/') +
+            "?t=search&q=" + enc(query) +
+            (if (category.isNotEmpty()) "&cat=" + enc(category) else "") +
+            "&apikey=" + enc(indexer.apiKey.trim()) +
+            "&limit=" + SEARCH_LIMIT
+        val res = httpGet(
+            url, UA_APP, "application/xml, text/xml, */*",
+            connectMs = 4000, readMs = 8000
+        )
+        if (res.error != null) {
+            return SearchOutcome(emptyList(), 0, "fetch failed: ${res.error}", false)
+        }
+        if (res.status == 429) {
+            rateLimitedUntil[indexer.id] =
+                System.currentTimeMillis() + RATE_LIMIT_COOLDOWN_MS
+            return SearchOutcome(emptyList(), 429, "rate limited (HTTP 429)", true)
+        }
+        if (res.status !in 200..299) {
+            return SearchOutcome(emptyList(), res.status, "HTTP ${res.status}", false)
+        }
+        // Newznab reports errors as HTTP 200 with an <error> element.
+        val error = parseNewznabError(res.body)
+        val items = parseNewznabXml(res.body)
+        if (error == null) {
+            searchCache[cacheKey] = System.currentTimeMillis() to items
+        }
+        rememberItems(indexer, items)
+        return SearchOutcome(items, res.status, error, false)
+    }
+
+    private fun rememberItems(indexer: Indexer, items: List<NzbItem>) {
+        if (itemByRef.size > 5000) itemByRef.clear()
+        for (item in items) {
+            if (item.guid.isNotEmpty()) {
+                itemByRef[indexer.id + "|" + item.guid] = item
+            }
+            itemByRef[indexer.id + "|" + item.nzbUrl] = item
+        }
+    }
+
+    private fun normalizeQuery(q: String): String =
+        q.trim().lowercase().replace(Regex("\\s+"), " ")
+
+    /**
+     * Raw per-indexer test, no PornTube involved. t=caps needs no
+     * credentials, so it separates "blocked/unreachable" from "key
+     * problem". Output contains no secrets (counts and titles only,
+     * never URLs with keys).
      */
     fun debugSearch(prefs: Prefs, q: String): JSONObject {
-        val apiKey = prefs.nzbFinderKey.trim()
         val out = JSONObject()
         out.put("version", VERSION)
         out.put("q", q)
-        out.put("hasNzbFinderKey", apiKey.isNotEmpty())
-        val caps = httpGet(NZBFINDER_API + "?t=caps", UA_APP, "application/xml, text/xml, */*")
-        out.put("capsStatus", if (caps.error != null) "fetch failed: ${caps.error}" else caps.status)
-        val tries = JSONArray()
-        for (cat in listOf("6000", "")) {
-            val t = JSONObject()
-            t.put("cat", if (cat.isEmpty()) "(none)" else cat)
-            val url = NZBFINDER_API + "?t=search&q=" + enc(q) +
-                (if (cat.isNotEmpty()) "&cat=$cat" else "") +
-                "&apikey=" + enc(apiKey) + "&limit=10"
-            val res = httpGet(url, UA_APP, "application/xml, text/xml, */*")
-            if (res.error != null) {
-                t.put("error", "fetch failed: ${res.error}")
-            } else {
-                t.put("status", res.status)
-                val err = parseNewznabError(res.body)
-                t.put("error", err ?: JSONObject.NULL)
-                val items = parseNewznabXml(res.body)
-                t.put("count", items.size)
-                t.put("titles", JSONArray(items.take(5).map { it.title }))
+        val indexersJson = JSONObject()
+        val configured = prefs.indexers().filter { it.apiUrl.trim().isNotEmpty() }
+        for (indexer in configured) {
+            val info = JSONObject()
+            info.put("enabled", indexer.enabled)
+            info.put("hasKey", indexer.apiKey.trim().isNotEmpty())
+            val apiBase = indexer.apiUrl.trim().trimEnd('/')
+            val caps = httpGet(
+                apiBase + "?t=caps", UA_APP, "application/xml, text/xml, */*",
+                connectMs = 4000, readMs = 8000
+            )
+            info.put(
+                "capsStatus",
+                if (caps.error != null) "fetch failed: ${caps.error}" else caps.status
+            )
+            if (indexer.apiKey.trim().isNotEmpty()) {
+                val category = indexer.category.trim()
+                val url = apiBase + "?t=search&q=" + enc(q) +
+                    (if (category.isNotEmpty()) "&cat=" + enc(category) else "") +
+                    "&apikey=" + enc(indexer.apiKey.trim()) + "&limit=10"
+                val res = httpGet(
+                    url, UA_APP, "application/xml, text/xml, */*",
+                    connectMs = 4000, readMs = 8000
+                )
+                if (res.error != null) {
+                    info.put("searchError", "fetch failed: ${res.error}")
+                } else {
+                    info.put("searchStatus", res.status)
+                    info.put("error", parseNewznabError(res.body) ?: JSONObject.NULL)
+                    val items = parseNewznabXml(res.body)
+                    info.put("count", items.size)
+                    info.put("titles", JSONArray(items.take(5).map { it.title }))
+                }
             }
-            tries.put(t)
+            indexersJson.put(indexer.name, info)
         }
-        out.put("tries", tries)
+        out.put("indexers", indexersJson)
         return out
     }
 
@@ -443,6 +814,16 @@ object BridgeLogic {
     )
     private val SIZE_EL_RE = Regex("<enclosure[^>]*length=\"(\\d+)\"", RegexOption.IGNORE_CASE)
     private val PUBDATE_RE = Regex("<pubDate>([^<]+)</pubDate>", RegexOption.IGNORE_CASE)
+    private val GUID_ATTR_RE = Regex(
+        "<newznab:attr[^>]*name=\"guid\"[^>]*value=\"([^\"]*)\"",
+        RegexOption.IGNORE_CASE
+    )
+    private val GUID_EL_RE = Regex("<guid[^>]*>([^<]+)</guid>", RegexOption.IGNORE_CASE)
+    private val CATEGORY_EL_RE = Regex("<category>([^<]+)</category>", RegexOption.IGNORE_CASE)
+    private val CATEGORY_ATTR_RE = Regex(
+        "<newznab:attr[^>]*name=\"category\"[^>]*value=\"([^\"]*)\"",
+        RegexOption.IGNORE_CASE
+    )
     private val ERROR_RE = Regex("<error[^>]*>", RegexOption.IGNORE_CASE)
     private val ERROR_CODE_RE = Regex("code=\"([^\"]*)\"", RegexOption.IGNORE_CASE)
     private val ERROR_DESC_RE = Regex("description=\"([^\"]*)\"", RegexOption.IGNORE_CASE)
@@ -476,16 +857,41 @@ object BridgeLogic {
                 ?: SIZE_EL_RE.find(body)?.groupValues?.get(1)?.toLongOrNull()
                 ?: 0L
             val pubDate = PUBDATE_RE.find(body)?.groupValues?.get(1) ?: ""
+            val category = CATEGORY_EL_RE.find(body)?.groupValues?.get(1)
+                ?.let { unescapeXml(it).trim() }
+                ?: CATEGORY_ATTR_RE.find(body)?.groupValues?.get(1)?.trim()
+                ?: ""
             items.add(
                 NzbItem(
                     title = unescapeXml(title).trim(),
+                    guid = parseGuid(body),
                     nzbUrl = unescapeXml(enclosure).trim(),
                     size = size,
-                    pubDate = pubDate
+                    pubDate = pubDate,
+                    category = category
                 )
             )
         }
         return items
+    }
+
+    /**
+     * The release id for t=get. Prefer the newznab guid attr; the <guid>
+     * element is often a details-page URL, whose last path segment is the
+     * id on NZBFinder/Crawler/Althub. Empty when nothing usable is found
+     * (callers then fall back to the enclosure URL).
+     */
+    private fun parseGuid(itemBody: String): String {
+        val attr = GUID_ATTR_RE.find(itemBody)?.groupValues?.get(1)?.trim()
+        if (!attr.isNullOrEmpty()) return unescapeXml(attr)
+        val element = GUID_EL_RE.find(itemBody)?.groupValues?.get(1)?.trim()
+            ?.let { unescapeXml(it) } ?: return ""
+        val candidate = if (element.contains("://")) {
+            element.trimEnd('/').substringAfterLast('/')
+        } else {
+            element
+        }
+        return if (candidate.isNotEmpty() && !candidate.contains(' ')) candidate else ""
     }
 
     private fun parseNewznabError(xml: String): String? {
@@ -516,6 +922,28 @@ object BridgeLogic {
         }
     }
 
+    /** RFC 822 pubDate -> ISO 8601 for Stremio `released`, null if unparseable. */
+    private fun pubDateToIso(pubDate: String): String? {
+        if (pubDate.isBlank()) return null
+        val patterns = listOf(
+            "EEE, dd MMM yyyy HH:mm:ss Z",
+            "EEE, dd MMM yyyy HH:mm:ss zzz",
+            "dd MMM yyyy HH:mm:ss Z"
+        )
+        for (pattern in patterns) {
+            try {
+                val parsed: Date = SimpleDateFormat(pattern, Locale.US).parse(pubDate.trim())
+                    ?: continue
+                val out = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
+                out.timeZone = TimeZone.getTimeZone("UTC")
+                return out.format(parsed)
+            } catch (e: Exception) {
+                // try the next pattern
+            }
+        }
+        return null
+    }
+
     /** Percent-encode like JS encodeURIComponent (space -> %20, ':' -> %3A). */
     private fun enc(s: String): String {
         val sb = StringBuilder()
@@ -540,13 +968,19 @@ object BridgeLogic {
 
     private data class HttpResult(val status: Int, val body: String, val error: String?)
 
-    private fun httpGet(url: String, userAgent: String, accept: String?): HttpResult {
+    private fun httpGet(
+        url: String,
+        userAgent: String,
+        accept: String?,
+        connectMs: Int = 10000,
+        readMs: Int = 20000
+    ): HttpResult {
         var current = url
         try {
             for (hop in 0..5) {
                 val conn = URL(current).openConnection() as HttpURLConnection
-                conn.connectTimeout = 10000
-                conn.readTimeout = 20000
+                conn.connectTimeout = connectMs
+                conn.readTimeout = readMs
                 conn.instanceFollowRedirects = false
                 conn.setRequestProperty("User-Agent", userAgent)
                 if (accept != null) conn.setRequestProperty("Accept", accept)

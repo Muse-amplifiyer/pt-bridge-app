@@ -2,6 +2,7 @@ package local.ptbridge.app
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -16,6 +17,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.text.InputType
+import android.view.Gravity
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
@@ -27,15 +29,20 @@ import android.widget.Toast
 
 /**
  * Settings + status screen. Everything is entered here by the user;
- * the NZBFinder key never leaves this phone except to NZBFinder itself.
+ * indexer keys never leave this phone except to the indexers themselves.
+ *
+ * Two addons are hosted: PT Bridge (PornTube item -> NZB streams) and
+ * Usenet Search (search bar -> one item per indexer -> releases).
  */
 class MainActivity : Activity() {
 
     private lateinit var prefs: Prefs
     private lateinit var statusText: TextView
-    private lateinit var manifestUrlText: TextView
+    private lateinit var bridgeUrlText: TextView
+    private lateinit var searchUrlText: TextView
     private lateinit var debugUrlText: TextView
     private lateinit var startStopButton: Button
+    private lateinit var indexerListLayout: LinearLayout
     private lateinit var keyField: EditText
     private lateinit var porntubeField: EditText
     private lateinit var nntpField: EditText
@@ -57,8 +64,10 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         prefs = Prefs(this)
         prefs.token() // make sure a token exists for the URL display
+        prefs.indexers() // seed presets / migrate the v1.0.0 NZBFinder key
         buildUi()
         loadSettings()
+        refreshIndexerRows()
         refreshStatus()
     }
 
@@ -132,6 +141,16 @@ class MainActivity : Activity() {
             return b
         }
 
+        fun urlText(): TextView {
+            val tv = TextView(this).apply {
+                textSize = 14f
+                typeface = Typeface.MONOSPACE
+                setTextIsSelectable(true)
+            }
+            add(tv, 4)
+            return tv
+        }
+
         val title = TextView(this).apply {
             text = "PT Bridge"
             textSize = 26f
@@ -140,8 +159,10 @@ class MainActivity : Activity() {
         add(title)
 
         note(
-            "Hosts the PornTube Usenet addon on this phone for VyseTV on your " +
-                "Wi-Fi. NZBFinder is searched from your home IP — no cloud service."
+            "Hosts two addons on this phone for NuVio/VyseTV on your Wi-Fi: " +
+                "PornTube Usenet streams, and Usenet Search (search any title, " +
+                "one result per indexer). Indexers are searched from your home " +
+                "IP — no cloud service."
         )
 
         statusText = TextView(this).apply {
@@ -150,24 +171,41 @@ class MainActivity : Activity() {
         }
         add(statusText, 16)
 
-        label("Manifest URL — paste into VyseTV: Settings → Addons → Add an addon")
-        manifestUrlText = TextView(this).apply {
-            textSize = 14f
-            typeface = Typeface.MONOSPACE
-            setTextIsSelectable(true)
-        }
-        add(manifestUrlText, 4)
+        label("PT Bridge addon (PornTube streams) — paste into NuVio/VyseTV Addons")
+        bridgeUrlText = urlText()
+        button("Copy PT Bridge manifest URL", 8) { copyUrl(bridgeManifestUrl(), "PT Bridge") }
 
-        button("Copy manifest URL", 8) { copyManifestUrl() }
+        label("Usenet Search addon — paste into NuVio/VyseTV Addons")
+        searchUrlText = urlText()
+        button("Copy Usenet Search manifest URL", 8) {
+            copyUrl(searchManifestUrl(), "Usenet Search")
+        }
+        note(
+            "Install both. Search any title in NuVio/VyseTV and you get one " +
+                "item per indexer; open it to see that indexer's releases, " +
+                "tap a release to play it."
+        )
 
         startStopButton = button("Start server", 14) { onStartStop() }
 
-        label("NZBFinder API key")
+        label("Indexers", 18)
+        note(
+            "Both addons search every enabled indexer. Add your API key to " +
+                "each one you use and switch it on. Althub works from your " +
+                "home IP but counts against its 2-IP limit."
+        )
+        indexerListLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        add(indexerListLayout, 6)
+        button("Add indexer", 8) { onAddIndexer() }
+
+        label("NZBFinder API key", 18)
         keyField = field(
             "Paste your NZBFinder API key",
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         )
-        note("Stored only on this phone. Sent only to nzbfinder.ws.")
+        note("Same key as the NZBFinder entry above. Stored only on this phone.")
 
         label("PornTube manifest URL")
         porntubeField = field(
@@ -175,14 +213,17 @@ class MainActivity : Activity() {
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI or
                 InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         )
-        note("The same PornTube addon URL you use in VyseTV/NuVio.")
+        note("The same PornTube addon URL you use in NuVio/VyseTV. Only the PT Bridge addon needs it.")
 
-        label("NNTP server (optional)")
+        label("NNTP server")
         nntpField = field(
             "nntps://user:pass@news.example.com:563/5",
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         )
-        note("Leave empty — VyseTV falls back to its own configured provider.")
+        note(
+            "Needed if you play in NuVio (it doesn't fall back to its own " +
+                "provider). Leave empty for VyseTV."
+        )
 
         label("Port")
         portField = field("8977", InputType.TYPE_CLASS_NUMBER)
@@ -198,6 +239,7 @@ class MainActivity : Activity() {
             if (BridgeService.running && prefs.port != BridgeService.runningPort) {
                 toast("Restart the server to apply the new port")
             }
+            refreshIndexerRows()
             refreshStatus()
         }
 
@@ -209,12 +251,12 @@ class MainActivity : Activity() {
 
         button("Regenerate token", 10) {
             prefs.regenerateToken()
-            toast("New token — paste the new manifest URL into VyseTV again")
+            toast("New token — paste both new manifest URLs into NuVio/VyseTV again")
             refreshStatus()
         }
-        note("The token is the random part of the URL; it keeps other devices on your Wi-Fi out.")
+        note("The token is the random part of the URLs; it keeps other devices on your Wi-Fi out.")
 
-        label("Debug URL (open in a browser to test NZBFinder)")
+        label("Debug URL (test indexers in a browser)")
         debugUrlText = TextView(this).apply {
             textSize = 12f
             typeface = Typeface.MONOSPACE
@@ -243,11 +285,210 @@ class MainActivity : Activity() {
     }
 
     // ------------------------------------------------------------------
+    // Indexer list UI
+    // ------------------------------------------------------------------
+
+    private fun refreshIndexerRows() {
+        indexerListLayout.removeAllViews()
+        for (indexer in prefs.indexers()) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(4), 0, dp(4))
+            }
+            val host = indexer.apiUrl
+                .removePrefix("https://").removePrefix("http://")
+            val keyState = if (indexer.apiKey.trim().isEmpty()) "no key" else "key set"
+            val nameText = TextView(this).apply {
+                text = "${indexer.name}\n$host · cat ${indexer.category} · $keyState"
+                textSize = 14f
+            }
+            row.addView(
+                nameText,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            val toggle = Switch(this)
+            toggle.isChecked = indexer.enabled
+            toggle.setOnCheckedChangeListener { _, isChecked ->
+                val list = prefs.indexers().toMutableList()
+                list.firstOrNull { it.id == indexer.id }?.enabled = isChecked
+                prefs.saveIndexers(list)
+                if (isChecked && indexer.apiKey.trim().isEmpty()) {
+                    toast("${indexer.name} has no API key yet — tap Edit to add it")
+                }
+            }
+            row.addView(toggle)
+            val editButton = Button(this).apply {
+                text = "Edit"
+                setOnClickListener { showIndexerDialog(indexer.id) }
+            }
+            row.addView(editButton)
+            val deleteButton = Button(this).apply {
+                text = "Delete"
+                setOnClickListener { confirmDeleteIndexer(indexer) }
+            }
+            row.addView(deleteButton)
+            indexerListLayout.addView(
+                row,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+    }
+
+    private fun onAddIndexer() {
+        val existing = prefs.indexers()
+        val missingPresets = Indexer.presets().filter { preset ->
+            existing.none { it.id == preset.id }
+        }
+        val choices = missingPresets.map { it.name } + "Custom indexer…"
+        AlertDialog.Builder(this)
+            .setTitle("Add indexer")
+            .setItems(choices.toTypedArray()) { _, which ->
+                if (which < missingPresets.size) {
+                    val preset = missingPresets[which]
+                    val list = prefs.indexers().toMutableList()
+                    list.add(preset)
+                    prefs.saveIndexers(list)
+                    refreshIndexerRows()
+                    showIndexerDialog(preset.id)
+                } else {
+                    showIndexerDialog(null)
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    /** Edit an existing indexer by id, or create a custom one when null. */
+    private fun showIndexerDialog(indexerId: String?) {
+        val existing = indexerId?.let { id ->
+            prefs.indexers().firstOrNull { it.id == id }
+        }
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(4))
+        }
+        fun dialogLabel(text: String) {
+            layout.addView(TextView(this).apply {
+                this.text = text
+                textSize = 13f
+                setTypeface(null, Typeface.BOLD)
+                setPadding(0, dp(10), 0, 0)
+            })
+        }
+        fun dialogField(hint: String, value: String, inputType: Int): EditText {
+            val et = EditText(this).apply {
+                this.hint = hint
+                this.inputType = inputType
+                isSingleLine = true
+                setText(value)
+            }
+            layout.addView(et)
+            return et
+        }
+
+        dialogLabel("Name")
+        val nameField = dialogField(
+            "e.g. NZBFinder", existing?.name ?: "",
+            InputType.TYPE_CLASS_TEXT
+        )
+        dialogLabel("API URL (usually ends /api)")
+        val urlField = dialogField(
+            "https://nzbfinder.ws/api", existing?.apiUrl ?: "",
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI or
+                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        )
+        dialogLabel("API key")
+        val apiKeyField = dialogField(
+            "Paste the indexer's API key", existing?.apiKey ?: "",
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        )
+        dialogLabel("Category (6000 = XXX, empty = all)")
+        val categoryField = dialogField(
+            "6000", existing?.category ?: "6000",
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        )
+        val enabledSwitch = Switch(this).apply {
+            text = "Enabled"
+            isChecked = existing?.enabled ?: true
+            setPadding(0, dp(12), 0, 0)
+        }
+        layout.addView(enabledSwitch)
+
+        val scroll = ScrollView(this)
+        scroll.addView(layout)
+
+        AlertDialog.Builder(this)
+            .setTitle(if (existing != null) "Edit ${existing.name}" else "Custom indexer")
+            .setView(scroll)
+            .setPositiveButton("Save") { _, _ ->
+                val name = nameField.text.toString().trim()
+                val apiUrl = normalizeApiUrl(urlField.text.toString())
+                if (name.isEmpty() || apiUrl.isEmpty()) {
+                    toast("Name and API URL are required")
+                    return@setPositiveButton
+                }
+                val list = prefs.indexers().toMutableList()
+                if (existing != null) {
+                    list.firstOrNull { it.id == existing.id }?.apply {
+                        this.name = name
+                        this.apiUrl = apiUrl
+                        this.apiKey = apiKeyField.text.toString().trim()
+                        this.category = categoryField.text.toString().trim()
+                        this.enabled = enabledSwitch.isChecked
+                    }
+                } else {
+                    list.add(
+                        Indexer(
+                            id = newIndexerId(name, list),
+                            name = name,
+                            apiUrl = apiUrl,
+                            apiKey = apiKeyField.text.toString().trim(),
+                            category = categoryField.text.toString().trim(),
+                            enabled = enabledSwitch.isChecked
+                        )
+                    )
+                }
+                prefs.saveIndexers(list)
+                if (existing?.id == "nzbfinder") {
+                    keyField.setText(apiKeyField.text.toString().trim())
+                    prefs.nzbFinderKey = apiKeyField.text.toString().trim()
+                }
+                refreshIndexerRows()
+                toast("Saved $name")
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun confirmDeleteIndexer(indexer: Indexer) {
+        AlertDialog.Builder(this)
+            .setTitle("Delete ${indexer.name}?")
+            .setMessage("Its API key is removed from this phone. You can add it again later.")
+            .setPositiveButton("Delete") { _, _ ->
+                val list = prefs.indexers().filter { it.id != indexer.id }
+                prefs.saveIndexers(list)
+                if (indexer.id == "nzbfinder") {
+                    keyField.setText("")
+                    prefs.nzbFinderKey = ""
+                }
+                refreshIndexerRows()
+                toast("Deleted ${indexer.name}")
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    // ------------------------------------------------------------------
     // Settings
     // ------------------------------------------------------------------
 
     private fun loadSettings() {
-        keyField.setText(prefs.nzbFinderKey)
+        val nzbfinder = prefs.indexers().firstOrNull { it.id == "nzbfinder" }
+        keyField.setText(nzbfinder?.apiKey ?: prefs.nzbFinderKey)
         val base = prefs.porntubeBase
         porntubeField.setText(if (base.isEmpty()) "" else "$base/manifest.json")
         nntpField.setText(prefs.nntpServer)
@@ -256,7 +497,22 @@ class MainActivity : Activity() {
     }
 
     private fun saveSettings() {
-        prefs.nzbFinderKey = keyField.text.toString().trim()
+        // The NZBFinder key field is a shortcut editor for the NZBFinder
+        // indexer entry; the indexer list stays the source of truth.
+        val key = keyField.text.toString().trim()
+        prefs.nzbFinderKey = key
+        val list = prefs.indexers().toMutableList()
+        val nzbfinder = list.firstOrNull { it.id == "nzbfinder" }
+        if (nzbfinder != null) {
+            nzbfinder.apiKey = key
+        } else if (key.isNotEmpty()) {
+            list.add(
+                0,
+                Indexer("nzbfinder", "NZBFinder", "https://nzbfinder.ws/api", key, "6000", true)
+            )
+        }
+        prefs.saveIndexers(list)
+
         prefs.porntubeBase = normalizePorntubeBase(porntubeField.text.toString())
         prefs.nntpServer = nntpField.text.toString().trim()
         val port = portField.text.toString().trim().toIntOrNull()
@@ -276,10 +532,11 @@ class MainActivity : Activity() {
             toast("Server stopped")
         } else {
             saveSettings()
+            refreshIndexerRows()
             requestNotificationPermission()
             BridgeService.start(this)
-            if (prefs.nzbFinderKey.isEmpty() || prefs.porntubeBase.isEmpty()) {
-                toast("Started — but set the NZBFinder key and PornTube URL, streams are empty until then")
+            if (prefs.enabledIndexers().isEmpty()) {
+                toast("Started — but enable an indexer with an API key, results are empty until then")
             } else {
                 toast("Server starting")
             }
@@ -287,21 +544,24 @@ class MainActivity : Activity() {
         handler.postDelayed({ refreshStatus() }, 600)
     }
 
-    private fun manifestUrl(): String? {
+    private fun baseUrl(): String? {
         val ip = LanIp.find() ?: return null
         val port = if (BridgeService.running) BridgeService.runningPort else prefs.port
-        return "http://$ip:$port/${prefs.token()}/manifest.json"
+        return "http://$ip:$port/${prefs.token()}"
     }
 
-    private fun copyManifestUrl() {
-        val url = manifestUrl()
+    private fun bridgeManifestUrl(): String? = baseUrl()?.let { "$it/manifest.json" }
+
+    private fun searchManifestUrl(): String? = baseUrl()?.let { "$it/search/manifest.json" }
+
+    private fun copyUrl(url: String?, label: String) {
         if (url == null) {
             toast("Connect this phone to Wi-Fi first")
             return
         }
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        clipboard.setPrimaryClip(ClipData.newPlainText("PT Bridge manifest URL", url))
-        toast("Manifest URL copied")
+        clipboard.setPrimaryClip(ClipData.newPlainText("$label manifest URL", url))
+        toast("$label manifest URL copied")
     }
 
     private fun requestNotificationPermission() {
@@ -348,11 +608,11 @@ class MainActivity : Activity() {
         }
         startStopButton.text = if (BridgeService.running) "Stop server" else "Start server"
 
-        val url = manifestUrl()
-        manifestUrlText.text = url
-            ?: "Connect this phone to Wi-Fi to see the URL (port $port)"
+        val noWifi = "Connect this phone to Wi-Fi to see the URL (port $port)"
+        bridgeUrlText.text = bridgeManifestUrl() ?: noWifi
+        searchUrlText.text = searchManifestUrl() ?: noWifi
         debugUrlText.text = if (ip != null) {
-            "http://$ip:$port/${prefs.token()}/debug/search?q=HouseHumpers"
+            "http://$ip:$port/${prefs.token()}/search/debug/search?q=HouseHumpers"
         } else {
             "—"
         }

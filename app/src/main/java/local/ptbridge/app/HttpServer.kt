@@ -10,9 +10,20 @@ import java.net.URLDecoder
 import java.util.concurrent.Executors
 
 /**
- * Minimal HTTP/1.1 server for the Stremio addon endpoints.
- * Everything lives under /{token}/... ; anything else is 404 except a
- * plain root status page (no secrets, no token).
+ * Minimal HTTP/1.1 server for the two Stremio addons this app hosts:
+ *
+ *   /{token}/manifest.json                        PT Bridge (PornTube streams)
+ *   /{token}/stream/movie/{id}.json
+ *   /{token}/search/manifest.json                 Usenet Search (standalone)
+ *   /{token}/search/catalog/series/usenet-search/search={q}.json
+ *   /{token}/search/meta/series/{id}.json
+ *   /{token}/search/stream/series/{id}.json
+ *   /{token}/search/poster/{indexerId}.png
+ *   /{token}/debug/...                            diagnostics, no secrets
+ *
+ * Anything else is 404 except a plain root status page (no secrets, no
+ * token). Search-addon ids are never written to the request log: a
+ * fallback form can embed an enclosure URL (with API key) in base64.
  */
 class HttpServer(
     private val prefs: Prefs,
@@ -82,10 +93,11 @@ class HttpServer(
             }
             val method = parts[0].uppercase()
             val target = parts[1]
+            val host = parseHost(headerText)
             when (method) {
                 "OPTIONS" -> respond(socket, 204, "text/plain", "", false)
-                "GET" -> route(socket, target, headOnly = false)
-                "HEAD" -> route(socket, target, headOnly = true)
+                "GET" -> route(socket, target, host, headOnly = false)
+                "HEAD" -> route(socket, target, host, headOnly = true)
                 else -> respond(socket, 405, "application/json", "{\"streams\":[]}", false)
             }
         } catch (e: Exception) {
@@ -118,7 +130,17 @@ class HttpServer(
         return null
     }
 
-    private fun route(socket: Socket, target: String, headOnly: Boolean) {
+    private fun parseHost(headerText: String): String? {
+        for (line in headerText.lineSequence().drop(1)) {
+            if (line.startsWith("host:", ignoreCase = true)) {
+                val value = line.substring(5).trim()
+                if (value.isNotEmpty()) return value
+            }
+        }
+        return null
+    }
+
+    private fun route(socket: Socket, target: String, host: String?, headOnly: Boolean) {
         val qIndex = target.indexOf('?')
         val path = if (qIndex >= 0) target.substring(0, qIndex) else target
         val queryString = if (qIndex >= 0) target.substring(qIndex + 1) else ""
@@ -129,15 +151,17 @@ class HttpServer(
                 socket, 200, "text/html",
                 "<!doctype html><html><head><title>PT Bridge</title></head><body>" +
                     "<h1>PT Bridge ${BridgeLogic.VERSION}</h1>" +
-                    "<p>Addon server is running. Open the PT Bridge app on the spare " +
-                    "phone for the manifest URL to paste into VyseTV.</p></body></html>",
+                    "<p>Addon server is running (PornTube Usenet + Usenet Search). " +
+                    "Open the PT Bridge app on the spare phone for the manifest " +
+                    "URLs to paste into NuVio/VyseTV.</p></body></html>",
                 headOnly
             )
             return
         }
 
         val segments = path.split('/').filter { it.isNotEmpty() }
-        if (segments.isEmpty() || segments[0] != prefs.token()) {
+        val token = prefs.token()
+        if (segments.isEmpty() || segments[0] != token) {
             LogBuffer.add("404 $path")
             respond(socket, 404, "application/json", "{\"error\":\"not found\"}", headOnly)
             return
@@ -145,6 +169,7 @@ class HttpServer(
         val rest = segments.drop(1)
 
         when {
+            // ---- PT Bridge addon (unchanged from v1.0.0) ----
             rest == listOf("manifest.json") -> {
                 LogBuffer.add("manifest.json -> 200")
                 respond(
@@ -178,11 +203,93 @@ class HttpServer(
                 respond(socket, 200, "application/json", body.toString(2), headOnly)
             }
 
+            // ---- Usenet Search addon ----
+            rest == listOf("search", "manifest.json") -> {
+                LogBuffer.add("search manifest.json -> 200")
+                respond(
+                    socket, 200, "application/json",
+                    BridgeLogic.searchManifestJson(host, token).toString(), headOnly
+                )
+            }
+
+            isSearchCatalog(rest) -> {
+                val query = catalogSearchQuery(rest)
+                val body = BridgeLogic.handleSearchCatalog(prefs, query, host, token)
+                val count = body.optJSONArray("metas")?.length() ?: 0
+                LogBuffer.add("search catalog q=$query -> $count indexer items")
+                respond(socket, 200, "application/json", body.toString(), headOnly)
+            }
+
+            rest.size == 4 && rest[0] == "search" && rest[1] == "meta" &&
+                rest[2] == "series" && rest[3].endsWith(".json") -> {
+                val id = Uri.decode(rest[3].removeSuffix(".json"))
+                val body = BridgeLogic.handleSearchMeta(prefs, id, host, token)
+                val videos = body.optJSONObject("meta")
+                    ?.optJSONArray("videos")?.length() ?: 0
+                LogBuffer.add("search meta -> $videos releases")
+                respond(socket, 200, "application/json", body.toString(), headOnly)
+            }
+
+            rest.size == 4 && rest[0] == "search" && rest[1] == "stream" &&
+                rest[2] == "series" && rest[3].endsWith(".json") -> {
+                val id = Uri.decode(rest[3].removeSuffix(".json"))
+                val body = BridgeLogic.handleSearchStream(prefs, id)
+                val count = body.optJSONArray("streams")?.length() ?: 0
+                LogBuffer.add("search stream -> $count streams")
+                respond(socket, 200, "application/json", body.toString(), headOnly)
+            }
+
+            rest.size == 3 && rest[0] == "search" && rest[1] == "poster" &&
+                rest[2].endsWith(".png") -> {
+                val indexerId = Uri.decode(rest[2].removeSuffix(".png"))
+                val name = prefs.indexers().firstOrNull { it.id == indexerId }?.name
+                    ?: indexerId
+                respondBytes(socket, 200, "image/png", Poster.png(indexerId, name), headOnly)
+            }
+
+            rest == listOf("search", "debug", "search") -> {
+                val q = parseQuery(queryString)["q"] ?: ""
+                val body = BridgeLogic.debugSearch(prefs, q)
+                LogBuffer.add("search debug q=$q")
+                respond(socket, 200, "application/json", body.toString(2), headOnly)
+            }
+
             else -> {
-                LogBuffer.add("404 $path")
+                LogBuffer.add("404 (under token)")
                 respond(socket, 404, "application/json", "{\"error\":\"not found\"}", headOnly)
             }
         }
+    }
+
+    /**
+     * Catalog shapes:
+     *   search/catalog/series/usenet-search/search={q}.json
+     *   search/catalog/series/usenet-search.json        (no query -> empty)
+     */
+    private fun isSearchCatalog(rest: List<String>): Boolean {
+        if (rest.size == 5) {
+            return rest[0] == "search" && rest[1] == "catalog" &&
+                rest[2] == "series" && rest[3] == "usenet-search" &&
+                rest[4].endsWith(".json")
+        }
+        if (rest.size == 4) {
+            return rest[0] == "search" && rest[1] == "catalog" &&
+                rest[2] == "series" && rest[3] == "usenet-search.json"
+        }
+        return false
+    }
+
+    /** Pull search=... out of the catalog extras segment, any arg order. */
+    private fun catalogSearchQuery(rest: List<String>): String {
+        if (rest.size != 5) return ""
+        val extras = rest[4].removeSuffix(".json")
+        for (pair in extras.split('&')) {
+            val eq = pair.indexOf('=')
+            if (eq <= 0) continue
+            val key = urlDecode(pair.substring(0, eq))
+            if (key == "search") return urlDecode(pair.substring(eq + 1))
+        }
+        return ""
     }
 
     private fun parseQuery(queryString: String): Map<String, String> {
@@ -213,7 +320,16 @@ class HttpServer(
         body: String,
         headOnly: Boolean
     ) {
-        val bodyBytes = body.toByteArray(Charsets.UTF_8)
+        respondBytes(socket, code, contentType, body.toByteArray(Charsets.UTF_8), headOnly)
+    }
+
+    private fun respondBytes(
+        socket: Socket,
+        code: Int,
+        contentType: String,
+        bodyBytes: ByteArray,
+        headOnly: Boolean
+    ) {
         val headers = "HTTP/1.1 $code ${reason(code)}\r\n" +
             "Content-Type: $contentType\r\n" +
             "Content-Length: ${bodyBytes.size}\r\n" +
