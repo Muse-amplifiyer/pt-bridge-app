@@ -451,6 +451,37 @@ class Prefs(context: Context) {
         return editor.commit()
     }
 
+    /**
+     * Last search results per source (query + metas JSON), so the
+     * no-query catalog behind the Discover/Home grid survives an
+     * app restart. App-private storage; bounded — oversize payloads
+     * stay in memory only. Metas carry no credentials (image proxy
+     * ids and self-contained release payloads only).
+     */
+    fun saveLastSearch(sourceId: String, query: String, metasJson: String) {
+        if (metasJson.length > MAX_LAST_SEARCH_CHARS) return
+        val o = JSONObject()
+        o.put("q", query)
+        o.put("metas", metasJson)
+        sp.edit().putString(lastSearchKey(sourceId), o.toString()).apply()
+    }
+
+    /** (query, metas JSON) for a source, or null if never searched. */
+    fun lastSearch(sourceId: String): Pair<String, String>? {
+        val raw = sp.getString(lastSearchKey(sourceId), null) ?: return null
+        return try {
+            val o = JSONObject(raw)
+            val metas = o.optString("metas")
+            if (metas.isEmpty()) null else o.optString("q") to metas
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun lastSearchKey(sourceId: String): String =
+        KEY_LAST_SEARCH_PREFIX +
+            sourceId.replace(Regex("[^A-Za-z0-9_-]"), "_")
+
     private fun generateToken(): String {
         val bytes = ByteArray(12)
         SecureRandom().nextBytes(bytes)
@@ -477,6 +508,8 @@ class Prefs(context: Context) {
         private const val KEY_ENABLED = "enabled"
         private const val KEY_TOKEN = "token"
         private const val KEY_INDEXERS = "indexers_json"
+        private const val KEY_LAST_SEARCH_PREFIX = "last_search_"
+        private const val MAX_LAST_SEARCH_CHARS = 600_000
     }
 }
 

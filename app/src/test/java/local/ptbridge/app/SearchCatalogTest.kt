@@ -26,9 +26,15 @@ class SearchCatalogTest {
         assertEquals("movie", first.getString("type"))
         assertEquals("usenet-nzbfinder", first.getString("id"))
         assertEquals("NZBFinder", first.getString("name"))
-        val extra = first.getJSONArray("extra").getJSONObject(0)
-        assertEquals("search", extra.getString("name"))
-        assertTrue(extra.getBoolean("isRequired"))
+        val extra = first.getJSONArray("extra")
+        assertEquals(2, extra.length())
+        assertEquals("search", extra.getJSONObject(0).getString("name"))
+        // Search extra must NOT be required: required extras keep
+        // the catalog out of Discover/Home, which is where the
+        // poster grid lives (v1.4.3).
+        assertTrue(!extra.getJSONObject(0).optBoolean("isRequired", false))
+        assertEquals("skip", extra.getJSONObject(1).getString("name"))
+        assertTrue(!extra.getJSONObject(1).optBoolean("isRequired", false))
         assertEquals(
             "usenet-easynews",
             catalogs.getJSONObject(2).getString("id")
@@ -216,6 +222,55 @@ class DisplayNameTest {
         assertEquals(
             "Some Plain Title",
             BridgeLogic.displayName("Some Plain Title")
+        )
+    }
+
+    @Test
+    fun catalogExtrasAnyCombinationAndOrder() {
+        val a = BridgeLogic.parseCatalogExtras("search=love+is&skip=50")
+        assertEquals("love is", a["search"])
+        assertEquals("50", a["skip"])
+        val b = BridgeLogic.parseCatalogExtras("skip=100&genre=All")
+        assertEquals("100", b["skip"])
+        assertEquals("All", b["genre"])
+        assertNull(b["search"])
+        val c = BridgeLogic.parseCatalogExtras("genre=Sci-Fi&search=x%20y")
+        assertEquals("Sci-Fi", c["genre"])
+        assertEquals("x y", c["search"])
+        assertTrue(BridgeLogic.parseCatalogExtras("").isEmpty())
+        assertTrue(BridgeLogic.parseCatalogExtras("skip").isEmpty())
+    }
+
+    @Test
+    fun sliceMetasPagesBySkip() {
+        val metas = (0 until 120).map {
+            org.json.JSONObject().put("id", "m$it")
+        }
+        assertEquals(50, BridgeLogic.sliceMetas(metas, 0, 50).length())
+        assertEquals(
+            "m50",
+            BridgeLogic.sliceMetas(metas, 50, 50)
+                .getJSONObject(0).getString("id")
+        )
+        assertEquals(20, BridgeLogic.sliceMetas(metas, 100, 50).length())
+        assertEquals(0, BridgeLogic.sliceMetas(metas, 120, 50).length())
+        assertEquals(0, BridgeLogic.sliceMetas(emptyList(), 0, 50).length())
+        assertEquals(50, BridgeLogic.sliceMetas(metas, -5, 50).length())
+    }
+
+    @Test
+    fun rewriteUrlHostKeepsPath() {
+        assertEquals(
+            "http://127.0.0.1:8977/tok/img/abc",
+            BridgeLogic.rewriteUrlHost(
+                "http://192.168.1.50:8977/tok/img/abc", "127.0.0.1:8977"
+            )
+        )
+        assertEquals(
+            "http://192.168.1.50:8977/",
+            BridgeLogic.rewriteUrlHost(
+                "http://127.0.0.1:8977", "192.168.1.50:8977"
+            )
         )
     }
 }

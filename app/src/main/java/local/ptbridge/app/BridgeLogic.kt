@@ -46,7 +46,7 @@ import java.util.concurrent.TimeUnit
  */
 object BridgeLogic {
 
-    const val VERSION = "1.4.2"
+    const val VERSION = "1.4.3"
 
     /**
      * Search release id prefix. Must NOT start with another addon's
@@ -726,7 +726,19 @@ object BridgeLogic {
         return sources
     }
 
-    /** Catalog objects for the search manifest, one per source. */
+    /**
+     * Catalog objects for the search manifest, one per source.
+     *
+     * The "search" extra is deliberately NOT required: clients only
+     * list a catalog in Discover/Home when it has no required
+     * extras, and those surfaces render the poster grid the search
+     * rows lack. A no-query catalog request serves the source's
+     * last search results from cache (see handleSearchCatalog), so
+     * the flow is: search, clear the query, open the catalog in
+     * Discover (or its Home row's View All) for the grid. Search
+     * still works because the extra is present. "skip" is declared
+     * for grid pagination.
+     */
     internal fun searchCatalogs(
         sources: List<Pair<String, String>>
     ): JSONArray {
@@ -734,15 +746,43 @@ object BridgeLogic {
         for ((sourceId, name) in sources) {
             val searchExtra = JSONObject()
             searchExtra.put("name", "search")
-            searchExtra.put("isRequired", true)
+            val skipExtra = JSONObject()
+            skipExtra.put("name", "skip")
             val catalog = JSONObject()
             catalog.put("type", "movie")
             catalog.put("id", "usenet-$sourceId")
             catalog.put("name", name)
-            catalog.put("extra", JSONArray(listOf(searchExtra)))
+            catalog.put("extra", JSONArray(listOf(searchExtra, skipExtra)))
             catalogs.put(catalog)
         }
         return catalogs
+    }
+
+    /**
+     * Parse a catalog extras segment ("search=love&skip=50",
+     * "genre=All&skip=0", any order/combination) into key -> value.
+     * Values are URL-decoded; unknown keys are kept for the caller
+     * to ignore.
+     */
+    internal fun parseCatalogExtras(segment: String): Map<String, String> {
+        val out = HashMap<String, String>()
+        for (pair in segment.split('&')) {
+            if (pair.isEmpty()) continue
+            val eq = pair.indexOf('=')
+            if (eq <= 0) continue
+            val key = try {
+                java.net.URLDecoder.decode(pair.substring(0, eq), "UTF-8")
+            } catch (e: Exception) {
+                pair.substring(0, eq)
+            }
+            val value = try {
+                java.net.URLDecoder.decode(pair.substring(eq + 1), "UTF-8")
+            } catch (e: Exception) {
+                pair.substring(eq + 1)
+            }
+            out[key] = value
+        }
+        return out
     }
 
     // ------------------------------------------------------------------
@@ -1768,18 +1808,118 @@ object BridgeLogic {
      * the legacy merged catalog id "usenet-search" — every source
      * merged. An unknown/disabled source id answers empty.
      */
+    // ------------------------------------------------------------------
+    // Last-search cache: no-query catalog requests (Discover/Home
+    // grid surfaces) serve each source's most recent search results
+    // instead of fetching. Home refetches catalogs on load, so these
+    // requests must never trigger indexer calls (rate limits).
+    // Persisted in app-private storage so the grid survives an app
+    // restart; poster URLs are host-rewritten on serve because the
+    // LAN/loopback host may differ from search time.
+    // ------------------------------------------------------------------
+
+    /** sourceId -> (query, metas JSON array string). */
+    private val lastSearchBySource =
+        ConcurrentHashMap<String, Pair<String, String>>()
+
+    private fun storeLastSearch(
+        prefs: Prefs,
+        sourceId: String,
+        query: String,
+        metas: JSONArray
+    ) {
+        if (metas.length() == 0) return
+        val json = metas.toString()
+        lastSearchBySource[sourceId] = query to json
+        prefs.saveLastSearch(sourceId, query, json)
+    }
+
+    /** Cached metas for one source, host-rewritten; empty if none. */
+    internal fun cachedSearchMetas(
+        prefs: Prefs,
+        sourceId: String,
+        host: String
+    ): List<JSONObject> {
+        val entry = lastSearchBySource[sourceId]
+            ?: prefs.lastSearch(sourceId)?.also {
+                lastSearchBySource[sourceId] = it
+            }
+            ?: return emptyList()
+        val arr = try {
+            JSONArray(entry.second)
+        } catch (e: Exception) {
+            return emptyList()
+        }
+        val out = mutableListOf<JSONObject>()
+        for (i in 0 until arr.length()) {
+            val meta = arr.optJSONObject(i) ?: continue
+            val copy = JSONObject(meta.toString())
+            for (key in listOf("poster", "background")) {
+                val url = copy.optString(key)
+                if (url.startsWith("http://")) {
+                    copy.put(key, rewriteUrlHost(url, host))
+                }
+            }
+            out.add(copy)
+        }
+        return out
+    }
+
+    /** Replace the host[:port] of an http URL, keeping the path. */
+    internal fun rewriteUrlHost(url: String, host: String): String {
+        val pathStart = url.indexOf('/', "http://".length)
+        return if (pathStart < 0) {
+            "http://$host/"
+        } else {
+            "http://$host" + url.substring(pathStart)
+        }
+    }
+
+    /** Page of metas starting at [skip], at most [cap] items. */
+    internal fun sliceMetas(
+        metas: List<JSONObject>,
+        skip: Int,
+        cap: Int
+    ): JSONArray {
+        val out = JSONArray()
+        val from = skip.coerceAtLeast(0)
+        for (i in from until minOf(metas.size, from + cap)) {
+            out.put(metas[i])
+        }
+        return out
+    }
+
     fun handleSearchCatalog(
         prefs: Prefs,
         catalogId: String,
         query: String,
+        skip: Int,
         host: String,
         token: String
     ): JSONObject {
         val metas = JSONArray()
         val q = query.trim()
-        if (q.isEmpty()) return JSONObject().put("metas", metas)
         val sourceFilter = catalogId.removePrefix("usenet-")
             .takeIf { it.isNotEmpty() && it != "search" }
+        if (q.isEmpty()) {
+            // Discover/Home grid surface: serve the last search
+            // results from cache, never fetch. Empty before the
+            // first search.
+            val cap = if (sourceFilter == null) {
+                SEARCH_GRID_CAP
+            } else {
+                SEARCH_SOURCE_CAP
+            }
+            val sourceIds = if (sourceFilter != null) {
+                listOf(sourceFilter)
+            } else {
+                searchSources(prefs).map { it.first }
+            }
+            val cached = sourceIds.flatMap {
+                cachedSearchMetas(prefs, it, host)
+            }
+            return JSONObject().put("metas", sliceMetas(cached, skip, cap))
+        }
         val indexers = prefs.searchIndexers().filter {
             sourceFilter == null || it.id == sourceFilter
         }
@@ -2084,10 +2224,17 @@ object BridgeLogic {
         } else {
             SEARCH_SOURCE_CAP
         }
-        for (candidate in mergeSearchCandidates(candidates, cap)) {
-            metas.put(candidate.meta)
+        val merged = mergeSearchCandidates(candidates, cap)
+        // Remember each source's results so the no-query catalog
+        // (Discover/Home grid) can serve them without fetching.
+        for ((sourceId, group) in merged.groupBy { it.sourceId }) {
+            val arr = JSONArray()
+            for (candidate in group) arr.put(candidate.meta)
+            storeLastSearch(prefs, sourceId, q, arr)
         }
-        return JSONObject().put("metas", metas)
+        return JSONObject().put(
+            "metas", sliceMetas(merged.map { it.meta }, skip, cap)
+        )
     }
 
     /** "nzbsearch:{sourceId}:rel:{base64url(payload)}" (legacy

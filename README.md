@@ -98,13 +98,19 @@ but category `6000` is not available on Althub; see below.)
 7. Use it:
    - **Search**: type any title in the search bar → one row per
      source (source, size and date on each item, preview screenshot
-     when the source provides one — Easynews items carry one);
-     scroll to the end of a row for its See All grid where the
-     client offers one → tap a release to play. The catalog list
-     follows your Search switches, so **after updating the app — or
-     changing which sources are enabled for Search — restart the
-     client or remove and re-add the Usenet Search addon once** so
-     the client refreshes its manifest (catalogs and item IDs).
+     when the source provides one — Easynews items carry one) →
+     tap a release to play. For the **poster grid** (mobile search
+     rows have none): search first, then clear the query and open
+     the catalog in Discover (inside the Search tab, catalog
+     dropdown), or use its Home row's **View All** — the grid shows
+     that source's last search results, served from cache without
+     re-searching. The catalogs also appear as Home rows; hide or
+     reorder them in the client's settings if unwanted. The catalog
+     list follows your Search switches, so **after updating the
+     app — or changing which sources are enabled for Search —
+     restart the client or remove and re-add the Usenet Search
+     addon once** so the client refreshes its manifest (catalogs
+     and item IDs).
    - **Bridge**: open an item from either source addon → Usenet
      streams from every enabled indexer appear, named by indexer,
      alongside that addon's own streams.

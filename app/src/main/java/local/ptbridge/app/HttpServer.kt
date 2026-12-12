@@ -276,13 +276,19 @@ class HttpServer(
 
             isSearchCatalog(rest) -> {
                 val catalogId = searchCatalogId(rest)
-                val query = catalogSearchQuery(rest)
+                val extras = catalogExtras(rest)
+                val query = extras["search"] ?: ""
+                val skip = extras["skip"]?.toIntOrNull() ?: 0
                 val body = BridgeLogic.handleSearchCatalog(
-                    prefs, catalogId, query, host, token
+                    prefs, catalogId, query, skip, host, token
                 )
                 val count = body.optJSONArray("metas")?.length() ?: 0
                 LogBuffer.add(
-                    "search catalog $catalogId q=$query -> $count releases"
+                    if (query.isBlank()) {
+                        "search catalog $catalogId cached -> $count releases"
+                    } else {
+                        "search catalog $catalogId q=$query -> $count releases"
+                    }
                 )
                 resetImageLogCounters()
                 respond(socket, 200, "application/json", body.toString(), headOnly)
@@ -382,7 +388,10 @@ class HttpServer(
      * source ("usenet-{sourceId}"); "usenet-search" is the legacy
      * merged catalog, still answered for stale-manifest clients:
      *   search/catalog/movie/usenet-nzbfinder/search={q}.json
-     *   search/catalog/movie/usenet-nzbfinder.json  (no query -> empty)
+     *   search/catalog/movie/usenet-nzbfinder/skip=50.json
+     *   search/catalog/movie/usenet-nzbfinder.json
+     * No-query shapes serve the source's last search results from
+     * cache (Discover/Home grid); they never trigger fetches.
      */
     private fun isSearchCatalog(rest: List<String>): Boolean {
         if (rest.size == 5) {
@@ -404,17 +413,13 @@ class HttpServer(
     private fun searchCatalogId(rest: List<String>): String =
         if (rest.size == 5) rest[3] else rest[3].removeSuffix(".json")
 
-    /** Pull search=... out of the catalog extras segment, any arg order. */
-    private fun catalogSearchQuery(rest: List<String>): String {
-        if (rest.size != 5) return ""
-        val extras = rest[4].removeSuffix(".json")
-        for (pair in extras.split('&')) {
-            val eq = pair.indexOf('=')
-            if (eq <= 0) continue
-            val key = urlDecode(pair.substring(0, eq))
-            if (key == "search") return urlDecode(pair.substring(eq + 1))
-        }
-        return ""
+    /**
+     * Catalog extras (search=/skip=/genre=, any combination/order)
+     * from the extras segment; empty for the no-extras shape.
+     */
+    private fun catalogExtras(rest: List<String>): Map<String, String> {
+        if (rest.size != 5) return emptyMap()
+        return BridgeLogic.parseCatalogExtras(rest[4].removeSuffix(".json"))
     }
 
     private fun parseQuery(queryString: String): Map<String, String> {
