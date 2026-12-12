@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- suspension bridge glyph -->
+    <path
+        android:pathData="M16,66 L34,38 Q54,64 74,38 L92,66"
+        android:strokeColor="#7FD4C1"
+        android:strokeWidth="5"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M34,34 L34,84 M74,34 L74,84"
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="6"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M14,74 L94,74"
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="6"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M45,57 L45,74 M54,60 L54,74 M63,57 L63,74"
+        android:fillColor="#00000000"
+        android:strokeColor="#7FD4C1"
+        android:strokeWidth="3.5"
+        android:strokeLineCap="round" />
+</vector>

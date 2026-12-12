@@ -1,0 +1,7 @@
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+# NOTE: keystore/ptbridge.p12 is committed on purpose (see README).
