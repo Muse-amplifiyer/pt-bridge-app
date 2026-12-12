@@ -40,6 +40,8 @@ class MainActivity : Activity() {
     private lateinit var statusText: TextView
     private lateinit var bridgeUrlText: TextView
     private lateinit var searchUrlText: TextView
+    private lateinit var bridgeLoopbackUrlText: TextView
+    private lateinit var searchLoopbackUrlText: TextView
     private lateinit var debugUrlText: TextView
     private lateinit var lastDebugUrlText: TextView
     private lateinit var lastStreamText: TextView
@@ -234,11 +236,21 @@ class MainActivity : Activity() {
         label("Bridge addon — paste into NuVio/VyseTV Addons")
         bridgeUrlText = urlText()
         button("Copy PT Bridge manifest URL", 8) { copyUrl(bridgeManifestUrl(), "PT Bridge") }
+        note("Same device (client app on this phone):")
+        bridgeLoopbackUrlText = urlText()
+        button("Copy PT Bridge manifest URL (same device)", 8) {
+            copyUrl(loopbackBridgeManifestUrl(), "PT Bridge (same device)")
+        }
 
         label("Usenet Search addon — paste into NuVio/VyseTV Addons")
         searchUrlText = urlText()
         button("Copy Usenet Search manifest URL", 8) {
             copyUrl(searchManifestUrl(), "Usenet Search")
+        }
+        note("Same device (client app on this phone):")
+        searchLoopbackUrlText = urlText()
+        button("Copy Usenet Search manifest URL (same device)", 8) {
+            copyUrl(loopbackSearchManifestUrl(), "Usenet Search (same device)")
         }
         note(
             "Install both. Search any title in NuVio/VyseTV and you get one " +
@@ -1250,6 +1262,20 @@ class MainActivity : Activity() {
 
     private fun searchManifestUrl(): String? = baseUrl()?.let { "$it/search/manifest.json" }
 
+    // Loopback variants for running the client on this same phone.
+    // The server binds all interfaces, so 127.0.0.1 reaches it with
+    // no Wi-Fi involved; other devices still use the LAN address.
+    private fun loopbackBaseUrl(): String {
+        val port = if (BridgeService.running) BridgeService.runningPort else prefs.port
+        return "http://127.0.0.1:$port/${prefs.token()}"
+    }
+
+    private fun loopbackBridgeManifestUrl(): String =
+        "${loopbackBaseUrl()}/manifest.json"
+
+    private fun loopbackSearchManifestUrl(): String =
+        "${loopbackBaseUrl()}/search/manifest.json"
+
     private fun copyText(clipLabel: String, text: String, toastText: String) {
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText(clipLabel, text))
@@ -1322,6 +1348,8 @@ class MainActivity : Activity() {
         val noWifi = "Connect this phone to Wi-Fi to see the URL (port $port)"
         setTextIfChanged(bridgeUrlText, bridgeManifestUrl() ?: noWifi)
         setTextIfChanged(searchUrlText, searchManifestUrl() ?: noWifi)
+        setTextIfChanged(bridgeLoopbackUrlText, loopbackBridgeManifestUrl())
+        setTextIfChanged(searchLoopbackUrlText, loopbackSearchManifestUrl())
         setTextIfChanged(
             debugUrlText,
             if (ip != null) {

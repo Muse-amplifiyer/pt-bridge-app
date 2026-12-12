@@ -89,6 +89,12 @@ but category `6000` is not available on Althub; see below.)
    - `http://192.168.1.50:8977/<token>/search/manifest.json` (Usenet Search)
 
    NuVio: Settings → Addons → Add. VyseTV: Settings → Addons → Add an addon.
+
+   **Same device:** if the client app runs on the same phone as
+   PT Bridge, use the "Same device" loopback URLs shown in the app
+   instead (`http://127.0.0.1:8977/<token>/manifest.json` and
+   `…/search/manifest.json`) — no Wi-Fi address needed. A TV or
+   another phone still uses the LAN address above.
 7. Use it:
    - **Search**: type any title in the search bar → one item per source
      (e.g. "NZBFinder: <title>", "Easynews: <title>") → open
