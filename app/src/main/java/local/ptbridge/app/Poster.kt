@@ -10,9 +10,11 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 
 /**
- * Generated poster art for Usenet Search releases without a preview screenshot:
- * a solid color per indexer with its name on it, so the search results
- * are tellable apart at a glance. Rendered once, cached in memory.
+ * Generated poster art for Usenet Search releases without a preview
+ * screenshot: a solid color per indexer with its name on it, so the
+ * search results are tellable apart at a glance. Landscape, like
+ * screenshot tiles, so mobile tiles are wider and fit more title
+ * text. Rendered once, cached in memory.
  */
 object Poster {
 
@@ -35,7 +37,7 @@ object Poster {
     )
 
     fun png(indexerId: String, name: String): ByteArray {
-        val key = indexerId + "|" + name
+        val key = indexerId + "|landscape|" + name
         cache[key]?.let { return it }
         val bytes = render(indexerId, name)
         cache[key] = bytes
@@ -43,8 +45,8 @@ object Poster {
     }
 
     private fun render(indexerId: String, name: String): ByteArray {
-        val width = 600
-        val height = 900
+        val width = 900
+        val height = 600
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
         val bg = PRESET_COLORS[indexerId]
@@ -66,7 +68,7 @@ object Poster {
             letterSpacing = 0.25f
         }
         canvas.drawText("USENET", width / 2f, height * 0.16f, smallPaint)
-        canvas.drawText("SEARCH", width / 2f, height * 0.90f, smallPaint)
+        canvas.drawText("SEARCH", width / 2f, height * 0.88f, smallPaint)
 
         // Indexer name, wrapped and shrunk to fit.
         val namePaint = Paint().apply {

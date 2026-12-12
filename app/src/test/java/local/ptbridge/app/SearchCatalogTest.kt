@@ -132,7 +132,7 @@ class RelevanceWebTermTest {
         )
         // WEB-DL tag shapes never produce a "web" term.
         assertEquals(
-            listOf("love", "blind", "s02e07"),
+            listOf("love", "blind", "s02e07", "h", "264"),
             Relevance.terms("Love.Is.Blind.S02E07.1080p.WEB-DL.H.264")
         )
         assertTrue(
@@ -169,5 +169,53 @@ class RelevanceWebTermTest {
         )
         assertTrue("studio" in terms && "scene" in terms)
         assertTrue("1080p" !in terms && "hevc" !in terms)
+    }
+}
+
+class DisplayNameTest {
+
+    @Test
+    fun dottedMovieNameWithYear() {
+        assertEquals(
+            "Love is in the web (2002)",
+            BridgeLogic.displayName("Love.is.in.the.web.2002.mkv")
+        )
+    }
+
+    @Test
+    fun sceneReleaseTailStripped() {
+        assertEquals(
+            "HouseHumpers 26 11 27 Lulu Chu And Liora Vane " +
+                "Newlywed Open House",
+            BridgeLogic.displayName(
+                "HouseHumpers.26.11.27.Lulu.Chu.And.Liora.Vane." +
+                    "Newlywed.Open.House.XXX.1080p.HEVC.x265.PRT"
+            )
+        )
+    }
+
+    @Test
+    fun groupSuffixAndQualityTailStripped() {
+        assertEquals(
+            "Love Is Blind Habibi S02E07 Meet The In-laws",
+            BridgeLogic.displayName(
+                "Love.Is.Blind.Habibi.S02E07.Meet.The.In-laws." +
+                    "1080p.NF.WEB-DL.DUAL.DDP5.1.H.264-RAWR"
+            )
+        )
+        assertEquals(
+            "Studio Scene Title",
+            BridgeLogic.displayName(
+                "Studio_Scene_Title_720p_WEBRip_x264-GRP.mp4"
+            )
+        )
+    }
+
+    @Test
+    fun plainTitleUnchanged() {
+        assertEquals(
+            "Some Plain Title",
+            BridgeLogic.displayName("Some Plain Title")
+        )
     }
 }

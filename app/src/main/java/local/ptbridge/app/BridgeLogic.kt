@@ -1636,6 +1636,80 @@ object BridgeLogic {
      * else the generated per-source art. Name/overview carry the
      * source, size and date so grid tiles stay readable.
      */
+    /** Strong quality/format tokens: everything from the first one
+     *  onward is release-tail noise (codec, source, group). */
+    private val DISPLAY_TAIL_JUNK = setOf(
+        "xxx", "1080p", "720p", "480p", "2160p", "4320p", "4k", "8k",
+        "uhd", "hevc", "x265", "x264", "h264", "h265", "avc", "av1",
+        "web-dl", "webdl", "webrip", "web-rip", "bluray", "blu-ray",
+        "bdrip", "brrip", "dvdrip", "hdtv", "hdr", "hdr10", "dv",
+        "dolby", "atmos", "dts", "aac", "ac3", "eac3", "ddp5", "dd5",
+        "mp3", "flac"
+    )
+
+    /** Weak junk: dropped as a token, does not truncate the title. */
+    private val DISPLAY_DROP_JUNK = setOf(
+        "proper", "repack", "internal", "limited", "multi", "subs",
+        "subbed", "dubbed", "hc", "amzn", "nf", "dsnp", "hmax",
+        "atvp", "pmtp", "dl", "rip"
+    )
+
+    private val DISPLAY_EXT = Regex(
+        "(?i)\\.(mkv|mp4|avi|wmv|m4v|mov|webm|mpg|mpeg|ts)$"
+    )
+    private val DISPLAY_YEAR = Regex("^(19|20)\\d{2}$")
+
+    /**
+     * Readable tile name from a release name: separators become
+     * spaces, the quality/codec/group tail is cut, a trailing year
+     * is parenthesized. Studio, date, performers and scene title
+     * (the identifying front) survive in original case.
+     * "Love.is.in.the.web.2002.mkv" -> "Love is in the web (2002)".
+     */
+    internal fun displayName(rawTitle: String): String {
+        var text = rawTitle.trim()
+        text = DISPLAY_EXT.replace(text, "")
+        // Bracketed segments are tags, not title.
+        text = text.replace(Regex("\\[[^\\]]*\\]"), " ")
+        var tokens = text.split(Regex("[._\\s]+"))
+            .map { it.trim(',', ';', ':', '|') }
+            .filter { it.isNotEmpty() }
+        // Trailing "-GROUP" suffix on the last token.
+        if (tokens.isNotEmpty()) {
+            val last = tokens.last()
+            val dash = last.lastIndexOf('-')
+            if (dash > 0) {
+                val suffix = last.substring(dash + 1)
+                val head = last.substring(0, dash)
+                if (suffix.length in 2..12 &&
+                    (head.lowercase() in DISPLAY_TAIL_JUNK ||
+                        suffix == suffix.uppercase())
+                ) {
+                    tokens = tokens.dropLast(1) + head
+                }
+            }
+        }
+        val kept = mutableListOf<String>()
+        var year: String? = null
+        for (token in tokens) {
+            val lower = token.lowercase()
+            if (lower in DISPLAY_TAIL_JUNK && kept.size >= 2) break
+            if (lower in DISPLAY_TAIL_JUNK ||
+                lower in DISPLAY_DROP_JUNK
+            ) {
+                continue
+            }
+            if (DISPLAY_YEAR.matches(token) && kept.isNotEmpty()) {
+                if (year == null) year = token
+                continue
+            }
+            kept.add(token)
+        }
+        if (kept.isEmpty()) return rawTitle.trim()
+        val name = kept.joinToString(" ")
+        return if (year != null) "$name ($year)" else name
+    }
+
     private fun releaseMeta(
         id: String,
         sourceId: String,
@@ -1650,7 +1724,11 @@ object BridgeLogic {
         val meta = JSONObject()
         meta.put("id", id)
         meta.put("type", "movie")
-        meta.put("name", title)
+        // Tile titles truncate hard on mobile: front-load the
+        // identifying text, strip the quality tail. The full
+        // original release name stays in the description (and in
+        // the stream title, built elsewhere from the raw name).
+        meta.put("name", displayName(title))
         // Poster is never omitted: the server passes an effective
         // host (Host header, else the socket's local address), and
         // loopback is the last-resort fallback. A tile with no
@@ -1662,13 +1740,15 @@ object BridgeLogic {
             meta.put("background", imageUrl)
             meta.put("posterShape", "landscape")
         } else {
-            meta.put(
-                "poster",
+            val posterUrl =
                 "http://$effectiveHost/$token/search/poster/$sourceId.png"
-            )
-            meta.put("posterShape", "poster")
+            meta.put("poster", posterUrl)
+            meta.put("background", posterUrl)
+            // Landscape like screenshot tiles: wider mobile tiles
+            // fit more title characters.
+            meta.put("posterShape", "landscape")
         }
-        val description = (listOf(sourceName) + overviewParts)
+        val description = (listOf(sourceName) + overviewParts + title)
             .filter { it.isNotEmpty() }
             .joinToString(" · ")
         meta.put("description", description)
