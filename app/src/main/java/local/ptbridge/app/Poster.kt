@@ -21,7 +21,8 @@ object Poster {
     private val PRESET_COLORS = mapOf(
         "nzbfinder" to Color.rgb(27, 79, 114),   // deep blue
         "crawler" to Color.rgb(30, 107, 74),     // green
-        "althub" to Color.rgb(94, 53, 131)       // purple
+        "althub" to Color.rgb(94, 53, 131),      // purple
+        "easynews" to Color.rgb(183, 85, 0)      // burnt orange
     )
 
     private val PALETTE = listOf(

@@ -242,8 +242,12 @@ class HttpServer(
             rest.size == 3 && rest[0] == "search" && rest[1] == "poster" &&
                 rest[2].endsWith(".png") -> {
                 val indexerId = Uri.decode(rest[2].removeSuffix(".png"))
-                val name = prefs.indexers().firstOrNull { it.id == indexerId }?.name
-                    ?: indexerId
+                val name = if (indexerId == Easynews.SOURCE_ID) {
+                    Easynews.SOURCE_NAME
+                } else {
+                    prefs.indexers().firstOrNull { it.id == indexerId }?.name
+                        ?: indexerId
+                }
                 respondBytes(socket, 200, "image/png", Poster.png(indexerId, name), headOnly)
             }
 

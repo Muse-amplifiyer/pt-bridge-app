@@ -29,17 +29,24 @@ import java.util.concurrent.TimeUnit
  *    indexer whose "episodes" are that indexer's releases. Tapping a
  *    release requests its stream: the exact NZB, fileIdx resolved.
  *
- * Streams NEVER carry fileMustInclude. `servers` is only sent when the
- * user entered a valid NNTP server (see NntpConfig — the string is
+ * Streams NEVER carry fileMustInclude. `servers` carries every enabled
+ * NNTP provider in fallback order (see NntpConfig — strings are
  * validated/normalized, never passed through raw; VyseTV falls back to
- * its own provider, NuVio does not, so NuVio playback needs it filled in).
+ * its own provider, NuVio does not, so NuVio playback needs at least
+ * one provider filled in).
+ *
+ * Search results (both addons, plus Easynews) pass a relevance filter
+ * (see Relevance): indexers partial-match aggressively, and no results
+ * beats wrong-title results — without demanding exact title equality.
+ * Easynews is a third source in the search addon: members search with
+ * direct HTTPS downloads, auth carried in stream headers.
  */
 object BridgeLogic {
 
-    const val VERSION = "1.1.1"
+    const val VERSION = "1.2.0"
 
     // Indexers ask for a User-Agent that represents the application.
-    private const val UA_APP = "pt-bridge-app/1.1.1"
+    private const val UA_APP = "pt-bridge-app/1.2.0"
     private const val UA_BROWSER =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -65,6 +72,42 @@ object BridgeLogic {
     // distinct bad value instead of on every stream request.
     private val lastNntpWarned =
         java.util.concurrent.atomic.AtomicReference<String?>(null)
+    // sourceId (indexer id or "easynews") -> (epoch ms, status text).
+    // Shown in the app UI so a source missing from NuVio results is
+    // explainable without opening the debug URL. No secrets in text.
+    private val sourceStatus = ConcurrentHashMap<String, Pair<Long, String>>()
+
+    /** Record a source's last search outcome for the app UI. */
+    private fun recordStatus(sourceId: String, text: String) {
+        sourceStatus[sourceId] = System.currentTimeMillis() to text
+    }
+
+    /** (epoch ms, text) of a source's last outcome, or null if never searched. */
+    fun statusOf(sourceId: String): Pair<Long, String>? = sourceStatus[sourceId]
+
+    /**
+     * Status text for a completed search: error, rate limit, zero, or
+     * relevant-of-raw counts. Althub answers refused IPs (its 2-IP slot
+     * limit) as HTTP 200 with zero items, so a persistent zero there
+     * gets that hint instead of looking like "no matches".
+     */
+    private fun outcomeStatus(
+        sourceId: String,
+        rawCount: Int,
+        keptCount: Int?,
+        error: String?,
+        rateLimited: Boolean
+    ): String = when {
+        rateLimited -> "rate limited — cooling down, try again in a few minutes"
+        error != null -> "error: $error"
+        rawCount == 0 && sourceId == "althub" ->
+            "0 results — if this persists, check Althub IP slots / key"
+        rawCount == 0 -> "0 results"
+        keptCount == null -> "$rawCount results"
+        keptCount == 0 -> "0 relevant of $rawCount (wrong titles filtered out)"
+        keptCount == rawCount -> "$keptCount results"
+        else -> "$keptCount relevant of $rawCount"
+    }
 
     private val ioPool = Executors.newCachedThreadPool()
     private val resolvePool = Executors.newFixedThreadPool(MAX_STREAMS)
@@ -97,12 +140,9 @@ object BridgeLogic {
         var enabledIndexers: Int = 0
         var hasBase: Boolean = false
         var hasNntp: Boolean = false
-        // NNTP shape only (scheme/host/port/connections) — never credentials.
-        var nntpScheme: String? = null
-        var nntpHost: String? = null
-        var nntpPort: Int? = null
-        var nntpConnections: Int? = null
-        var nntpError: String? = null
+        // Per-provider shape only (name/scheme/host/port/connections,
+        // enabled, error) — never credentials.
+        var nntpProviders: List<JSONObject> = emptyList()
         var metaOk: Boolean = false
         var releaseName: String? = null
         var queries: List<String> = emptyList()
@@ -121,11 +161,7 @@ object BridgeLogic {
             o.put("enabledIndexers", enabledIndexers)
             o.put("hasPorntubeBase", hasBase)
             o.put("hasNntpServer", hasNntp)
-            nntpScheme?.let { o.put("nntpScheme", it) }
-            nntpHost?.let { o.put("nntpHost", it) }
-            nntpPort?.let { o.put("nntpPort", it) }
-            nntpConnections?.let { o.put("nntpConnections", it) }
-            nntpError?.let { o.put("nntpError", it) }
+            o.put("nntpProviders", JSONArray(nntpProviders))
             o.put("metaOk", metaOk)
             releaseName?.let { o.put("releaseName", it) }
             o.put("queries", JSONArray(queries))
@@ -142,36 +178,68 @@ object BridgeLogic {
     }
 
     /**
-     * The canonical `servers` value for streams, or "" when the NNTP
-     * setting is unset or invalid. An invalid setting is logged once per
-     * distinct value (error text only, no secrets) and streams go out
-     * without servers instead of with a broken value that the player
-     * would report as an exhausted provider.
+     * The canonical `servers` values for streams: every enabled NNTP
+     * provider that parses valid, in list (fallback) order — first is
+     * primary. Invalid enabled entries are skipped and logged once per
+     * distinct value (error text only, no secrets) instead of being
+     * emitted broken for the player to report as exhaustion. Empty
+     * list means no `servers` field (VyseTV uses its own provider).
      */
-    private fun nntpServersValue(
-        prefs: Prefs,
-        parse: NntpParse = NntpConfig.parse(prefs.nntpServer)
-    ): String {
-        val server = parse.server
-        if (server != null) return server.toUrl()
-        if (parse.error != null && lastNntpWarned.getAndSet(prefs.nntpServer) != prefs.nntpServer) {
-            LogBuffer.add(
-                "NNTP server setting invalid — streams sent without servers. ${parse.error}"
-            )
+    private fun nntpServersList(prefs: Prefs): List<String> {
+        val urls = mutableListOf<String>()
+        for (provider in prefs.nntpProviders()) {
+            if (!provider.enabled) continue
+            val parse = NntpConfig.parse(provider.serverString)
+            val server = parse.server
+            when {
+                server == null -> {
+                    if (parse.error != null &&
+                        lastNntpWarned.getAndSet(provider.serverString) !=
+                        provider.serverString
+                    ) {
+                        LogBuffer.add(
+                            "NNTP provider '${provider.name}' invalid — " +
+                                "left out of streams. ${parse.error}"
+                        )
+                    }
+                }
+                server.username == "user" && server.password == "pass" -> {
+                    if (lastNntpWarned.getAndSet(provider.serverString) !=
+                        provider.serverString
+                    ) {
+                        LogBuffer.add(
+                            "NNTP provider '${provider.name}' still has the " +
+                                "template login user:pass — left out of streams " +
+                                "until real credentials are entered."
+                        )
+                    }
+                }
+                else -> urls.add(server.toUrl())
+            }
         }
-        return ""
+        return urls
     }
 
-    private fun fillNntpDiag(diag: Diag, parse: NntpParse) {
-        val server = parse.server
-        if (server != null) {
-            diag.nntpScheme = server.scheme
-            diag.nntpHost = server.host
-            diag.nntpPort = server.port
-            diag.nntpConnections = server.connections
+    /** Per-provider shape for debug output — never credentials. */
+    private fun nntpProvidersDiag(prefs: Prefs): List<JSONObject> =
+        prefs.nntpProviders().map { provider ->
+            val parse = NntpConfig.parse(provider.serverString)
+            val o = JSONObject()
+            o.put("name", provider.name)
+            o.put("enabled", provider.enabled)
+            val server = parse.server
+            if (server != null) {
+                o.put("scheme", server.scheme)
+                o.put("host", server.host)
+                o.put("port", server.port)
+                o.put("connections", server.connections)
+                if (server.username == "user" && server.password == "pass") {
+                    o.put("error", "template login user:pass not replaced yet")
+                }
+            }
+            parse.error?.let { o.put("error", it) }
+            o
         }
-        diag.nntpError = parse.error
-    }
 
     // ------------------------------------------------------------------
     // Manifests
@@ -206,9 +274,10 @@ object BridgeLogic {
         o.put("name", "Usenet Search (local)")
         o.put(
             "description",
-            "Search your Usenet indexers straight from the search bar. " +
-                "One result per indexer; open it to see that indexer's releases. " +
-                "Hosted on your spare phone — add indexers in the PT Bridge app."
+            "Search your Usenet indexers (and Easynews) straight from the " +
+                "search bar. One result per source; open it to see that " +
+                "source's releases. Hosted on your spare phone — add " +
+                "indexers in the PT Bridge app."
         )
         if (!host.isNullOrEmpty()) {
             o.put("logo", "http://$host/$token/search/poster/nzbfinder.png")
@@ -247,16 +316,15 @@ object BridgeLogic {
             return empty
         }
         val base = prefs.porntubeBase.trim().trimEnd('/')
-        val nntpParse = NntpConfig.parse(prefs.nntpServer)
-        val nntp = nntpServersValue(prefs, nntpParse)
+        val servers = nntpServersList(prefs)
         val indexers = prefs.enabledIndexers()
         if (diag != null) {
             diag.hasNzbFinderKey =
                 prefs.indexers().any { it.id == "nzbfinder" && it.apiKey.trim().isNotEmpty() }
             diag.enabledIndexers = indexers.size
             diag.hasBase = base.isNotEmpty()
-            diag.hasNntp = prefs.nntpServer.trim().isNotEmpty()
-            fillNntpDiag(diag, nntpParse)
+            diag.hasNntp = servers.isNotEmpty()
+            diag.nntpProviders = nntpProvidersDiag(prefs)
         }
         if (base.isEmpty()) {
             diag?.notes?.add("PornTube URL not set in the app")
@@ -318,6 +386,12 @@ object BridgeLogic {
         val allQueries = queries.toMutableList()
         if (studio.isNotEmpty() && studio !in allQueries) allQueries.add(studio)
 
+        // Relevance floor: whatever query found an item, its title must
+        // actually match the cleaned scene title (term overlap, not
+        // exact). Wrong-scene results from the same studio die here;
+        // no streams beats wrong streams.
+        val relevanceTerms = Relevance.terms(queries.firstOrNull() ?: releaseName)
+
         // 3. Query every enabled indexer in parallel.
         data class Scored(val indexer: Indexer, val item: NzbItem, val score: Int)
         data class IndexerRun(
@@ -334,14 +408,26 @@ object BridgeLogic {
                     val perQuery = JSONObject()
                     var error: String? = null
                     var foundCount = 0
+                    var droppedCount = 0
+                    val droppedTitles = mutableListOf<String>()
                     val seen = HashSet<String>()
                     var found: List<NzbItem> = emptyList()
                     for (q in allQueries) {
                         val outcome = searchIndexer(indexer, q)
                         if (outcome.error != null && error == null) error = outcome.error
-                        var items = outcome.items.filter { seen.add(it.nzbUrl) }
+                        val rawItems = outcome.items.filter { seen.add(it.nzbUrl) }
+                        foundCount += rawItems.size
+                        val keptItems = mutableListOf<NzbItem>()
+                        for (item in rawItems) {
+                            if (Relevance.keeps(relevanceTerms, item.title)) {
+                                keptItems.add(item)
+                            } else {
+                                droppedCount++
+                                if (droppedTitles.size < 3) droppedTitles.add(item.title)
+                            }
+                        }
+                        var items: List<NzbItem> = keptItems
                         perQuery.put(q, items.size)
-                        foundCount += items.size
                         if (q == studio) {
                             items = items.filter { scoreItem(it.title) >= 2 }
                         }
@@ -352,6 +438,9 @@ object BridgeLogic {
                         if (outcome.rateLimited) break
                     }
                     info.put("perQuery", perQuery)
+                    info.put("rawFound", foundCount)
+                    info.put("droppedByRelevance", droppedCount)
+                    info.put("droppedTitles", JSONArray(droppedTitles))
                     info.put("error", error ?: JSONObject.NULL)
                     val scored = found
                         .map { Scored(indexer, it, scoreItem(it.title)) }
@@ -415,10 +504,10 @@ object BridgeLogic {
                 item = s.item,
                 nzbUrl = s.item.nzbUrl,
                 file = resolved[i],
-                nntp = nntp
+                servers = servers
             )
             if (resolved[i] != null) withFileIdx++
-            if (nntp.isNotEmpty()) withServers++
+            if (servers.isNotEmpty()) withServers++
             streams.put(stream)
         }
         if (diag != null) {
@@ -427,8 +516,9 @@ object BridgeLogic {
             diag.streamsWithServers = withServers
             if (streams.length() == 0) {
                 diag.notes.add(
-                    "No indexer returned items for any query " +
-                        "(scene may not be indexed, or not under these words)"
+                    "No relevant items survived on any indexer (scene may " +
+                        "not be indexed, or only wrong-title results came " +
+                        "back and were filtered out — see droppedTitles)"
                 )
             }
         }
@@ -441,7 +531,7 @@ object BridgeLogic {
         item: NzbItem?,
         nzbUrl: String,
         file: NzbFile?,
-        nntp: String,
+        servers: List<String>,
         fallbackTitle: String = ""
     ): JSONObject {
         val title = item?.title?.ifEmpty { fallbackTitle } ?: fallbackTitle
@@ -465,10 +555,11 @@ object BridgeLogic {
             stream.put("behaviorHints", hints)
         }
         // VyseTV falls back to its own configured provider when servers is
-        // absent; NuVio does not, so send it whenever a valid one is set.
-        // The value arrives here already validated/normalized (or empty).
-        if (nntp.isNotEmpty()) {
-            stream.put("servers", JSONArray(listOf(nntp)))
+        // absent; NuVio does not, so send every enabled provider (fallback
+        // order, first is primary) whenever at least one is valid. The
+        // values arrive here already validated/normalized.
+        if (servers.isNotEmpty()) {
+            stream.put("servers", JSONArray(servers))
         }
         return stream
     }
@@ -488,42 +579,132 @@ object BridgeLogic {
         val q = query.trim()
         if (q.isEmpty()) return JSONObject().put("metas", metas)
         val indexers = prefs.enabledIndexers()
-        if (indexers.isEmpty()) return JSONObject().put("metas", metas)
+        val easynewsReady = prefs.easynewsSearchReady()
+        if (indexers.isEmpty() && !easynewsReady) {
+            return JSONObject().put("metas", metas)
+        }
 
-        val futures = indexers.map { indexer ->
+        // Indexers and Easynews searched in parallel; rows are emitted
+        // in a stable order (indexer list order, Easynews last).
+        val indexerFutures = indexers.map { indexer ->
             ioPool.submit(object : Callable<SearchOutcome> {
                 override fun call(): SearchOutcome = searchIndexer(indexer, q)
             })
         }
-        // Collect in indexer-list order so the rows are stable.
+        val easynewsFuture = if (easynewsReady) {
+            ioPool.submit(object : Callable<Easynews.Outcome> {
+                override fun call(): Easynews.Outcome = Easynews.search(
+                    prefs.easynewsUsername.trim(), prefs.easynewsPassword, q
+                )
+            })
+        } else {
+            null
+        }
+
         indexers.forEachIndexed { i, indexer ->
             val outcome = try {
-                futures[i].get(15, TimeUnit.SECONDS)
+                indexerFutures[i].get(15, TimeUnit.SECONDS)
             } catch (e: Exception) {
                 null
             }
-            if (outcome == null || outcome.items.isEmpty()) {
+            val kept = if (outcome == null) {
+                emptyList()
+            } else {
+                Relevance.filter(q, outcome.items) { it.title }.kept
+            }
+            if (outcome != null) {
+                recordStatus(
+                    indexer.id,
+                    outcomeStatus(
+                        indexer.id, outcome.items.size, kept.size,
+                        outcome.error, outcome.rateLimited
+                    )
+                )
+            }
+            if (kept.isEmpty()) {
                 LogBuffer.add(
                     "search catalog ${indexer.name}: " +
-                        (outcome?.error ?: "timeout/no results")
+                        (outcome?.error
+                            ?: "${outcome?.items?.size ?: 0} raw, 0 relevant")
                 )
                 return@forEachIndexed
             }
-            val meta = JSONObject()
-            meta.put("id", "ptsearch:${indexer.id}:${b64url(q)}")
-            meta.put("type", "series")
-            meta.put("name", "${indexer.name}: $q")
-            if (!host.isNullOrEmpty()) {
-                meta.put("poster", "http://$host/$token/search/poster/${indexer.id}.png")
-            }
-            meta.put(
-                "description",
-                "${outcome.items.size} results for '$q' on ${indexer.name}. " +
-                    "Open to see the releases; tap one to play it."
+            metas.put(
+                searchSourceMeta(
+                    sourceId = indexer.id,
+                    sourceName = indexer.name,
+                    query = q,
+                    count = kept.size,
+                    host = host,
+                    token = token
+                )
             )
-            metas.put(meta)
+        }
+
+        if (easynewsFuture != null) {
+            val outcome = try {
+                easynewsFuture.get(15, TimeUnit.SECONDS)
+            } catch (e: Exception) {
+                null
+            }
+            val kept = if (outcome == null) {
+                emptyList()
+            } else {
+                Relevance.filter(q, outcome.items) { it.filename }.kept
+            }
+            if (outcome != null) {
+                recordStatus(
+                    Easynews.SOURCE_ID,
+                    outcomeStatus(
+                        Easynews.SOURCE_ID, outcome.items.size, kept.size,
+                        outcome.error, rateLimited = false
+                    )
+                )
+            }
+            if (kept.isEmpty()) {
+                LogBuffer.add(
+                    "search catalog Easynews: " +
+                        (outcome?.error
+                            ?: "${outcome?.items?.size ?: 0} raw, 0 relevant")
+                )
+            } else {
+                metas.put(
+                    searchSourceMeta(
+                        sourceId = Easynews.SOURCE_ID,
+                        sourceName = Easynews.SOURCE_NAME,
+                        query = q,
+                        count = kept.size,
+                        host = host,
+                        token = token
+                    )
+                )
+            }
         }
         return JSONObject().put("metas", metas)
+    }
+
+    /** One catalog item per source: "NZBFinder: {query}", count in text. */
+    private fun searchSourceMeta(
+        sourceId: String,
+        sourceName: String,
+        query: String,
+        count: Int,
+        host: String?,
+        token: String
+    ): JSONObject {
+        val meta = JSONObject()
+        meta.put("id", "ptsearch:$sourceId:${b64url(query)}")
+        meta.put("type", "series")
+        meta.put("name", "$sourceName: $query")
+        if (!host.isNullOrEmpty()) {
+            meta.put("poster", "http://$host/$token/search/poster/$sourceId.png")
+        }
+        meta.put(
+            "description",
+            "$count relevant results for '$query' on $sourceName. " +
+                "Open to see the releases; tap one to play it."
+        )
+        return meta
     }
 
     fun handleSearchMeta(
@@ -533,50 +714,129 @@ object BridgeLogic {
         token: String
     ): JSONObject {
         val parsed = parseSearchId(id)
-        val indexer = parsed?.let { (indexerId, _) ->
-            prefs.indexers().firstOrNull { it.id == indexerId }
-        }
+        val sourceId = parsed?.first ?: ""
         val query = parsed?.second ?: ""
-        val name = if (indexer != null) "${indexer.name}: $query" else query
+        val isEasynews = sourceId == Easynews.SOURCE_ID
+        val indexer = if (isEasynews) {
+            null
+        } else {
+            prefs.indexers().firstOrNull { it.id == sourceId }
+        }
+        val sourceName = when {
+            isEasynews -> Easynews.SOURCE_NAME
+            indexer != null -> indexer.name
+            else -> sourceId
+        }
 
         val meta = JSONObject()
         meta.put("id", id)
         meta.put("type", "series")
-        meta.put("name", name)
-        if (indexer != null && !host.isNullOrEmpty()) {
-            meta.put("poster", "http://$host/$token/search/poster/${indexer.id}.png")
+        meta.put("name", if (query.isEmpty()) sourceName else "$sourceName: $query")
+        if (sourceId.isNotEmpty() && !host.isNullOrEmpty()) {
+            meta.put("poster", "http://$host/$token/search/poster/$sourceId.png")
         }
 
         val videos = JSONArray()
-        if (indexer != null && indexer.apiKey.trim().isNotEmpty() && query.isNotEmpty()) {
-            val outcome = searchIndexer(indexer, query)
-            meta.put(
-                "description",
-                "${outcome.items.size} results for '$query' on ${indexer.name}." +
-                    (outcome.error?.let { " ($it)" } ?: "")
-            )
-            outcome.items.take(SEARCH_LIMIT).forEachIndexed { i, item ->
-                val video = JSONObject()
-                val payload = if (item.guid.isNotEmpty()) {
-                    "g:" + item.guid
-                } else {
-                    "u:" + item.nzbUrl
+        when {
+            isEasynews && prefs.easynewsSearchReady() && query.isNotEmpty() -> {
+                val outcome = Easynews.search(
+                    prefs.easynewsUsername.trim(), prefs.easynewsPassword, query
+                )
+                val kept = Relevance.filter(query, outcome.items) { it.filename }.kept
+                recordStatus(
+                    Easynews.SOURCE_ID,
+                    outcomeStatus(
+                        Easynews.SOURCE_ID, outcome.items.size, kept.size,
+                        outcome.error, rateLimited = false
+                    )
+                )
+                meta.put(
+                    "description",
+                    "${kept.size} relevant results for '$query' on Easynews." +
+                        (outcome.error?.let { " ($it)" } ?: "")
+                )
+                kept.take(SEARCH_LIMIT).forEachIndexed { i, item ->
+                    val video = JSONObject()
+                    // Self-contained payload (download URL + display info,
+                    // no credentials) so playback survives an app restart.
+                    val payload = JSONObject()
+                    payload.put("u", item.downloadUrl)
+                    payload.put("t", item.filename)
+                    payload.put("s", item.sizeBytes)
+                    video.put(
+                        "id",
+                        "ptsearch:${Easynews.SOURCE_ID}:rel:${b64url("e:" + payload.toString())}"
+                    )
+                    video.put("title", item.filename)
+                    video.put("season", 1)
+                    video.put("episode", i + 1)
+                    if (item.ts > 0) {
+                        video.put("released", epochToIso(item.ts))
+                    }
+                    val overviewParts = mutableListOf<String>()
+                    if (item.sizeBytes > 0) {
+                        overviewParts.add(fmtSize(item.sizeBytes))
+                    } else if (item.sizeText.isNotEmpty()) {
+                        overviewParts.add(item.sizeText)
+                    }
+                    if (item.durationText.isNotEmpty()) {
+                        overviewParts.add(item.durationText)
+                    }
+                    if (item.fullres.isNotEmpty()) overviewParts.add(item.fullres)
+                    if (overviewParts.isNotEmpty()) {
+                        video.put("overview", overviewParts.joinToString(" · "))
+                    }
+                    videos.put(video)
                 }
-                video.put("id", "ptsearch:${indexer.id}:rel:${b64url(payload)}")
-                video.put("title", item.title)
-                video.put("season", 1)
-                video.put("episode", i + 1)
-                pubDateToIso(item.pubDate)?.let { video.put("released", it) }
-                val overviewParts = mutableListOf<String>()
-                if (item.size > 0) overviewParts.add(fmtSize(item.size))
-                if (item.category.isNotEmpty()) overviewParts.add(item.category)
-                if (overviewParts.isNotEmpty()) {
-                    video.put("overview", overviewParts.joinToString(" · "))
-                }
-                videos.put(video)
             }
-        } else {
-            meta.put("description", "Indexer not configured in the PT Bridge app.")
+
+            indexer != null && indexer.apiKey.trim().isNotEmpty() && query.isNotEmpty() -> {
+                val outcome = searchIndexer(indexer, query)
+                val kept = Relevance.filter(query, outcome.items) { it.title }.kept
+                recordStatus(
+                    indexer.id,
+                    outcomeStatus(
+                        indexer.id, outcome.items.size, kept.size,
+                        outcome.error, outcome.rateLimited
+                    )
+                )
+                meta.put(
+                    "description",
+                    "${kept.size} relevant results for '$query' on ${indexer.name}." +
+                        (outcome.error?.let { " ($it)" } ?: "")
+                )
+                kept.take(SEARCH_LIMIT).forEachIndexed { i, item ->
+                    val video = JSONObject()
+                    val payload = if (item.guid.isNotEmpty()) {
+                        "g:" + item.guid
+                    } else {
+                        "u:" + item.nzbUrl
+                    }
+                    video.put("id", "ptsearch:${indexer.id}:rel:${b64url(payload)}")
+                    video.put("title", item.title)
+                    video.put("season", 1)
+                    video.put("episode", i + 1)
+                    pubDateToIso(item.pubDate)?.let { video.put("released", it) }
+                    val overviewParts = mutableListOf<String>()
+                    if (item.size > 0) overviewParts.add(fmtSize(item.size))
+                    if (item.category.isNotEmpty()) overviewParts.add(item.category)
+                    if (overviewParts.isNotEmpty()) {
+                        video.put("overview", overviewParts.joinToString(" · "))
+                    }
+                    videos.put(video)
+                }
+            }
+
+            else -> {
+                meta.put(
+                    "description",
+                    if (isEasynews) {
+                        "Easynews search is not set up in the PT Bridge app."
+                    } else {
+                        "Indexer not configured in the PT Bridge app."
+                    }
+                )
+            }
         }
         meta.put("videos", videos)
         return JSONObject().put("meta", meta)
@@ -586,9 +846,49 @@ object BridgeLogic {
         val empty = JSONObject().put("streams", JSONArray())
         val parts = videoId.split(':')
         if (parts.size != 4 || parts[0] != "ptsearch" || parts[2] != "rel") return empty
+        val payload = unb64url(parts[3]) ?: return empty
+
+        // Easynews: direct HTTPS download, auth in stream headers.
+        if (parts[1] == Easynews.SOURCE_ID) {
+            if (!payload.startsWith("e:")) return empty
+            if (!prefs.easynewsSearchReady()) return empty
+            val data = try {
+                JSONObject(payload.substring(2))
+            } catch (e: Exception) {
+                return empty
+            }
+            val downloadUrl = data.optString("u")
+            if (!downloadUrl.startsWith("https://")) return empty
+            val filename = data.optString("t").ifEmpty { "Easynews release" }
+            val sizeBytes = data.optLong("s", 0L)
+            val auth = Easynews.authHeader(
+                prefs.easynewsUsername.trim(), prefs.easynewsPassword
+            )
+            val res = resolutionOf(filename)
+            val stream = JSONObject()
+            stream.put("name", Easynews.SOURCE_NAME + if (res.isNotEmpty()) " $res" else "")
+            val sizeLine = if (sizeBytes > 0) "\n📦 " + fmtSize(sizeBytes) else ""
+            stream.put("title", filename + sizeLine)
+            stream.put("description", filename + sizeLine)
+            stream.put("url", downloadUrl)
+            // VyseTV reads behaviorHints.proxyHeaders.request; other
+            // clients read top-level headers. Emit both — the password
+            // itself is never in the URL.
+            val requestHeaders = JSONObject()
+            requestHeaders.put("Authorization", auth)
+            val hints = JSONObject()
+            hints.put("filename", filename)
+            if (sizeBytes > 0) hints.put("videoSize", sizeBytes)
+            val proxyHeaders = JSONObject()
+            proxyHeaders.put("request", requestHeaders)
+            hints.put("proxyHeaders", proxyHeaders)
+            stream.put("behaviorHints", hints)
+            stream.put("headers", requestHeaders)
+            return JSONObject().put("streams", JSONArray(listOf(stream)))
+        }
+
         val indexer = prefs.indexers().firstOrNull { it.id == parts[1] } ?: return empty
         if (indexer.apiKey.trim().isEmpty()) return empty
-        val payload = unb64url(parts[3]) ?: return empty
 
         val nzbUrl: String
         val refKey: String
@@ -618,7 +918,7 @@ object BridgeLogic {
             item = item,
             nzbUrl = nzbUrl,
             file = file,
-            nntp = nntpServersValue(prefs),
+            servers = nntpServersList(prefs),
             fallbackTitle = fallbackTitle
         )
         return JSONObject().put("streams", JSONArray(listOf(stream)))
@@ -660,6 +960,10 @@ object BridgeLogic {
         }
         val cooldownUntil = rateLimitedUntil[indexer.id] ?: 0L
         if (System.currentTimeMillis() < cooldownUntil) {
+            recordStatus(
+                indexer.id,
+                outcomeStatus(indexer.id, 0, null, null, rateLimited = true)
+            )
             return SearchOutcome(emptyList(), 429, "rate limited (cooling down)", true)
         }
         val url = indexer.apiUrl.trim().trimEnd('/') +
@@ -672,14 +976,26 @@ object BridgeLogic {
             connectMs = 4000, readMs = 8000
         )
         if (res.error != null) {
+            recordStatus(
+                indexer.id,
+                outcomeStatus(indexer.id, 0, null, "fetch failed: ${res.error}", false)
+            )
             return SearchOutcome(emptyList(), 0, "fetch failed: ${res.error}", false)
         }
         if (res.status == 429) {
             rateLimitedUntil[indexer.id] =
                 System.currentTimeMillis() + RATE_LIMIT_COOLDOWN_MS
+            recordStatus(
+                indexer.id,
+                outcomeStatus(indexer.id, 0, null, null, rateLimited = true)
+            )
             return SearchOutcome(emptyList(), 429, "rate limited (HTTP 429)", true)
         }
         if (res.status !in 200..299) {
+            recordStatus(
+                indexer.id,
+                outcomeStatus(indexer.id, 0, null, "HTTP ${res.status}", false)
+            )
             return SearchOutcome(emptyList(), res.status, "HTTP ${res.status}", false)
         }
         // Newznab reports errors as HTTP 200 with an <error> element.
@@ -689,6 +1005,10 @@ object BridgeLogic {
             searchCache[cacheKey] = System.currentTimeMillis() to items
         }
         rememberItems(indexer, items)
+        recordStatus(
+            indexer.id,
+            outcomeStatus(indexer.id, items.size, null, error, false)
+        )
         return SearchOutcome(items, res.status, error, false)
     }
 
@@ -715,19 +1035,9 @@ object BridgeLogic {
         val out = JSONObject()
         out.put("version", VERSION)
         out.put("q", q)
-        // NNTP shape only — scheme/host/port/connections, never credentials.
-        val nntpParse = NntpConfig.parse(prefs.nntpServer)
-        val nntpJson = JSONObject()
-        nntpJson.put("set", prefs.nntpServer.trim().isNotEmpty())
-        val nntpServer = nntpParse.server
-        if (nntpServer != null) {
-            nntpJson.put("scheme", nntpServer.scheme)
-            nntpJson.put("host", nntpServer.host)
-            nntpJson.put("port", nntpServer.port)
-            nntpJson.put("connections", nntpServer.connections)
-        }
-        nntpParse.error?.let { nntpJson.put("error", it) }
-        out.put("nntp", nntpJson)
+        out.put("queryTerms", JSONArray(Relevance.terms(q)))
+        // NNTP providers, shape only — never credentials.
+        out.put("nntpProviders", JSONArray(nntpProvidersDiag(prefs)))
         val indexersJson = JSONObject()
         val configured = prefs.indexers().filter { it.apiUrl.trim().isNotEmpty() }
         for (indexer in configured) {
@@ -744,27 +1054,61 @@ object BridgeLogic {
                 if (caps.error != null) "fetch failed: ${caps.error}" else caps.status
             )
             if (indexer.apiKey.trim().isNotEmpty()) {
-                val category = indexer.category.trim()
-                val url = apiBase + "?t=search&q=" + enc(q) +
-                    (if (category.isNotEmpty()) "&cat=" + enc(category) else "") +
-                    "&apikey=" + enc(indexer.apiKey.trim()) + "&limit=10"
-                val res = httpGet(
-                    url, UA_APP, "application/xml, text/xml, */*",
-                    connectMs = 4000, readMs = 8000
+                val outcome = searchIndexer(indexer, q)
+                val filtered = Relevance.filter(q, outcome.items) { it.title }
+                recordStatus(
+                    indexer.id,
+                    outcomeStatus(
+                        indexer.id, outcome.items.size, filtered.kept.size,
+                        outcome.error, outcome.rateLimited
+                    )
                 )
-                if (res.error != null) {
-                    info.put("searchError", "fetch failed: ${res.error}")
-                } else {
-                    info.put("searchStatus", res.status)
-                    info.put("error", parseNewznabError(res.body) ?: JSONObject.NULL)
-                    val items = parseNewznabXml(res.body)
-                    info.put("count", items.size)
-                    info.put("titles", JSONArray(items.take(5).map { it.title }))
-                }
+                info.put("searchStatus", outcome.status)
+                info.put("error", outcome.error ?: JSONObject.NULL)
+                info.put("rawCount", outcome.items.size)
+                info.put("filteredCount", filtered.kept.size)
+                info.put("count", filtered.kept.size)
+                info.put("titles", JSONArray(filtered.kept.take(5).map { it.title }))
+                info.put(
+                    "droppedTitles",
+                    JSONArray(filtered.dropped.take(3).map { it.title })
+                )
             }
             indexersJson.put(indexer.name, info)
         }
         out.put("indexers", indexersJson)
+
+        // Easynews: enabled/credentials booleans + counts, never secrets.
+        val easy = JSONObject()
+        easy.put("enabled", prefs.easynewsEnabled)
+        easy.put(
+            "hasCredentials",
+            prefs.easynewsUsername.trim().isNotEmpty() &&
+                prefs.easynewsPassword.isNotEmpty()
+        )
+        if (prefs.easynewsSearchReady()) {
+            val outcome = Easynews.search(
+                prefs.easynewsUsername.trim(), prefs.easynewsPassword, q
+            )
+            val filtered = Relevance.filter(q, outcome.items) { it.filename }
+            recordStatus(
+                Easynews.SOURCE_ID,
+                outcomeStatus(
+                    Easynews.SOURCE_ID, outcome.items.size, filtered.kept.size,
+                    outcome.error, rateLimited = false
+                )
+            )
+            easy.put("searchStatus", outcome.status)
+            easy.put("error", outcome.error ?: JSONObject.NULL)
+            easy.put("rawCount", outcome.items.size)
+            easy.put("filteredCount", filtered.kept.size)
+            easy.put("titles", JSONArray(filtered.kept.take(5).map { it.filename }))
+            easy.put(
+                "droppedTitles",
+                JSONArray(filtered.dropped.take(3).map { it.filename })
+            )
+        }
+        out.put("easynews", easy)
         return out
     }
 
@@ -1006,6 +1350,13 @@ object BridgeLogic {
             }
         }
         return null
+    }
+
+    /** Epoch seconds -> ISO 8601 for Stremio `released`. */
+    private fun epochToIso(epochSeconds: Long): String {
+        val out = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
+        out.timeZone = TimeZone.getTimeZone("UTC")
+        return out.format(Date(epochSeconds * 1000))
     }
 
     /** Percent-encode like JS encodeURIComponent (space -> %20, ':' -> %3A). */

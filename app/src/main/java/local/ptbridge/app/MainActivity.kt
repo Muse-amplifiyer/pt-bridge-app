@@ -43,11 +43,17 @@ class MainActivity : Activity() {
     private lateinit var debugUrlText: TextView
     private lateinit var startStopButton: Button
     private lateinit var indexerListLayout: LinearLayout
-    private lateinit var keyField: EditText
+    private lateinit var providerListLayout: LinearLayout
+    // Inline per-indexer editors + status lines, keyed by indexer id.
+    // Rebuilt by refreshIndexerRows(); read back by saveSettings().
+    private val indexerKeyFields = HashMap<String, EditText>()
+    private val indexerCategoryFields = HashMap<String, EditText>()
+    private val indexerStatusTexts = HashMap<String, TextView>()
     private lateinit var porntubeField: EditText
-    private lateinit var nntpField: EditText
-    private lateinit var nntpStatusText: TextView
-    private lateinit var testNntpButton: Button
+    private lateinit var easynewsUserField: EditText
+    private lateinit var easynewsPassField: EditText
+    private lateinit var easynewsSwitch: Switch
+    private lateinit var easynewsStatusText: TextView
     private lateinit var portField: EditText
     private lateinit var autostartSwitch: Switch
     private lateinit var logText: TextView
@@ -68,9 +74,11 @@ class MainActivity : Activity() {
         prefs = Prefs(this)
         prefs.token() // make sure a token exists for the URL display
         prefs.indexers() // seed presets / migrate the v1.0.0 NZBFinder key
+        prefs.nntpProviders() // migrate the <= v1.1.1 single NNTP string
         buildUi()
         loadSettings()
         refreshIndexerRows()
+        refreshProviderRows()
         refreshStatus()
     }
 
@@ -164,8 +172,10 @@ class MainActivity : Activity() {
         note(
             "Hosts two addons on this phone for NuVio/VyseTV on your Wi-Fi: " +
                 "PornTube Usenet streams, and Usenet Search (search any title, " +
-                "one result per indexer). Indexers are searched from your home " +
-                "IP — no cloud service."
+                "one result per indexer, plus Easynews if you enable it). " +
+                "Indexers are searched from your home IP — no cloud service. " +
+                "Results are relevance-filtered: wrong-title matches are " +
+                "dropped rather than shown."
         )
 
         statusText = TextView(this).apply {
@@ -194,24 +204,19 @@ class MainActivity : Activity() {
 
         label("Indexers", 18)
         note(
-            "Both addons search every enabled indexer. Add your API key to " +
-                "each one you use and switch it on. Althub works from your " +
-                "home IP but counts against its 2-IP limit."
+            "Both addons search every enabled indexer. Paste each " +
+                "indexer's API key in its row, switch it on, Save settings. " +
+                "The status line under each one shows its last search " +
+                "outcome. Althub works from your home IP but counts " +
+                "against its 2-IP limit."
         )
         indexerListLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
         add(indexerListLayout, 6)
-        button("Add indexer", 8) { onAddIndexer() }
+        button("Add custom indexer", 8) { showIndexerDialog(null) }
 
-        label("NZBFinder API key", 18)
-        keyField = field(
-            "Paste your NZBFinder API key",
-            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-        )
-        note("Same key as the NZBFinder entry above. Stored only on this phone.")
-
-        label("PornTube manifest URL")
+        label("PornTube manifest URL", 18)
         porntubeField = field(
             "https://ptube.ers.pw/…/manifest.json",
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI or
@@ -219,25 +224,48 @@ class MainActivity : Activity() {
         )
         note("The same PornTube addon URL you use in NuVio/VyseTV. Only the PT Bridge addon needs it.")
 
-        label("NNTP server")
-        nntpField = field(
-            "nntps://user:pass@news.example.com:563/5",
+        label("NNTP providers (fallback order)", 18)
+        note(
+            "Streams carry every enabled provider, in list order — the " +
+                "first is primary, the rest are fallbacks if it can't " +
+                "serve the release. Use ↑ ↓ to reorder. Needed if you " +
+                "play in NuVio (it doesn't fall back to its own provider); " +
+                "leave the list empty for VyseTV. Format per provider: " +
+                "nntps://user:pass@news.example.com:563/5 — nntps is SSL " +
+                "(port 563), nntp is plain (port 119); the /5 is how many " +
+                "connections the player may open, don't exceed your plan. " +
+                "Tap Edit on a provider to test its login."
+        )
+        providerListLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        add(providerListLayout, 6)
+        button("Add NNTP provider", 8) { onAddProvider() }
+
+        label("Easynews search", 18)
+        note(
+            "Also search Easynews itself: it appears as its own item in " +
+                "search results, with direct downloads (no NZB). This is " +
+                "separate from the provider list above — the same account " +
+                "can be in both. Credentials stay on this phone."
+        )
+        easynewsUserField = field(
+            "Easynews username",
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        )
+        easynewsPassField = field(
+            "Easynews password",
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         )
-        note(
-            "Format: nntps://user:pass@news.example.com:563/5 — nntps is SSL " +
-                "(port 563), nntp is plain (port 119). The /5 is how many " +
-                "connections the player may open; don't exceed your plan. " +
-                "Special characters in the password are handled automatically. " +
-                "Needed if you play in NuVio (it doesn't fall back to its own " +
-                "provider); leave empty for VyseTV."
-        )
-        testNntpButton = button("Test NNTP", 8) { onTestNntp() }
-        nntpStatusText = TextView(this).apply {
-            textSize = 13f
-            visibility = android.view.View.GONE
+        easynewsSwitch = Switch(this).apply {
+            text = "Search Easynews too"
         }
-        add(nntpStatusText, 4)
+        add(easynewsSwitch, 10)
+        easynewsStatusText = TextView(this).apply {
+            textSize = 12f
+            alpha = 0.8f
+        }
+        add(easynewsStatusText, 2)
 
         label("Port")
         portField = field("8977", InputType.TYPE_CLASS_NUMBER)
@@ -248,15 +276,13 @@ class MainActivity : Activity() {
         add(autostartSwitch, 14)
 
         button("Save settings", 14) {
-            val nntpOk = saveSettings()
-            toast(
-                if (nntpOk) "Saved"
-                else "Saved — but fix the NNTP server (see the message under the field)"
-            )
+            saveSettings()
+            toast("Saved")
             if (BridgeService.running && prefs.port != BridgeService.runningPort) {
                 toast("Restart the server to apply the new port")
             }
             refreshIndexerRows()
+            refreshProviderRows()
             refreshStatus()
         }
 
@@ -305,78 +331,195 @@ class MainActivity : Activity() {
     // Indexer list UI
     // ------------------------------------------------------------------
 
+    /**
+     * Every indexer is a visible row on the main screen — presets
+     * (NZBFinder, Usenet-Crawler, Althub) always, customs as added.
+     * Each row: name + status line + toggle, then an inline API-key
+     * field, category field, Edit (name/URL), Delete (custom only).
+     * Inline fields are read back by saveSettings().
+     */
     private fun refreshIndexerRows() {
         indexerListLayout.removeAllViews()
+        indexerKeyFields.clear()
+        indexerCategoryFields.clear()
+        indexerStatusTexts.clear()
         for (indexer in prefs.indexers()) {
-            val row = LinearLayout(this).apply {
+            val block = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, dp(6), 0, dp(6))
+            }
+
+            // Line 1: name/host, toggle, edit, delete (custom only).
+            val topRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, dp(4), 0, dp(4))
             }
             val host = indexer.apiUrl
                 .removePrefix("https://").removePrefix("http://")
-            val keyState = if (indexer.apiKey.trim().isEmpty()) "no key" else "key set"
             val nameText = TextView(this).apply {
-                text = "${indexer.name}\n$host · cat ${indexer.category} · $keyState"
+                text = "${indexer.name}\n$host"
                 textSize = 14f
             }
-            row.addView(
+            topRow.addView(
                 nameText,
                 LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             )
             val toggle = Switch(this)
             toggle.isChecked = indexer.enabled
             toggle.setOnCheckedChangeListener { _, isChecked ->
+                // Persist inline edits too, so toggling never loses a
+                // key that was typed but not yet saved.
+                saveInlineIndexerFields()
                 val list = prefs.indexers().toMutableList()
                 list.firstOrNull { it.id == indexer.id }?.enabled = isChecked
                 prefs.saveIndexers(list)
-                if (isChecked && indexer.apiKey.trim().isEmpty()) {
-                    toast("${indexer.name} has no API key yet — tap Edit to add it")
+                updateSourceStatusTexts()
+                if (isChecked && indexer.apiKey.trim().isEmpty() &&
+                    indexerKeyFields[indexer.id]?.text?.toString()?.trim()
+                        .isNullOrEmpty()
+                ) {
+                    toast("${indexer.name} has no API key yet — paste it in its row")
                 }
             }
-            row.addView(toggle)
-            val editButton = Button(this).apply {
-                text = "Edit"
-                setOnClickListener { showIndexerDialog(indexer.id) }
+            topRow.addView(toggle)
+            fun smallButton(text: String, onClick: () -> Unit) {
+                val b = Button(this).apply {
+                    this.text = text
+                    minWidth = 0
+                    minimumWidth = 0
+                    setPadding(dp(8), 0, dp(8), 0)
+                    setOnClickListener { onClick() }
+                }
+                topRow.addView(b)
             }
-            row.addView(editButton)
-            val deleteButton = Button(this).apply {
-                text = "Delete"
-                setOnClickListener { confirmDeleteIndexer(indexer) }
+            smallButton("Edit") { showIndexerDialog(indexer.id) }
+            if (!indexer.isPreset) {
+                smallButton("Delete") { confirmDeleteIndexer(indexer) }
             }
-            row.addView(deleteButton)
+            block.addView(topRow)
+
+            // Line 2: inline API key + category.
+            val editRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val keyField = EditText(this).apply {
+                hint = "${indexer.name} API key"
+                inputType = InputType.TYPE_CLASS_TEXT or
+                    InputType.TYPE_TEXT_VARIATION_PASSWORD
+                isSingleLine = true
+                setText(indexer.apiKey)
+                textSize = 13f
+            }
+            indexerKeyFields[indexer.id] = keyField
+            editRow.addView(
+                keyField,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            val categoryLabel = TextView(this).apply {
+                text = " cat "
+                textSize = 12f
+                alpha = 0.75f
+            }
+            editRow.addView(categoryLabel)
+            val categoryField = EditText(this).apply {
+                hint = "6000"
+                inputType = InputType.TYPE_CLASS_TEXT or
+                    InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                isSingleLine = true
+                setText(indexer.category)
+                textSize = 13f
+            }
+            indexerCategoryFields[indexer.id] = categoryField
+            editRow.addView(
+                categoryField,
+                LinearLayout.LayoutParams(dp(72), ViewGroup.LayoutParams.WRAP_CONTENT)
+            )
+            block.addView(editRow)
+
+            // Line 3: last search outcome for this indexer.
+            val statusText = TextView(this).apply {
+                textSize = 12f
+                alpha = 0.8f
+            }
+            indexerStatusTexts[indexer.id] = statusText
+            block.addView(statusText)
+
             indexerListLayout.addView(
-                row,
+                block,
                 LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 )
             )
         }
+        updateSourceStatusTexts()
     }
 
-    private fun onAddIndexer() {
-        val existing = prefs.indexers()
-        val missingPresets = Indexer.presets().filter { preset ->
-            existing.none { it.id == preset.id }
-        }
-        val choices = missingPresets.map { it.name } + "Custom indexer…"
-        AlertDialog.Builder(this)
-            .setTitle("Add indexer")
-            .setItems(choices.toTypedArray()) { _, which ->
-                if (which < missingPresets.size) {
-                    val preset = missingPresets[which]
-                    val list = prefs.indexers().toMutableList()
-                    list.add(preset)
-                    prefs.saveIndexers(list)
-                    refreshIndexerRows()
-                    showIndexerDialog(preset.id)
-                } else {
-                    showIndexerDialog(null)
-                }
+    /** Persist inline key/category edits without rebuilding the rows. */
+    private fun saveInlineIndexerFields() {
+        if (indexerKeyFields.isEmpty()) return
+        val list = prefs.indexers().toMutableList()
+        var changed = false
+        for (indexer in list) {
+            val key = indexerKeyFields[indexer.id]?.text?.toString()?.trim()
+            val category = indexerCategoryFields[indexer.id]?.text?.toString()?.trim()
+            if (key != null && key != indexer.apiKey) {
+                indexer.apiKey = key
+                changed = true
             }
-            .setNegativeButton("Cancel", null)
-            .show()
+            if (category != null && category != indexer.category) {
+                indexer.category = category
+                changed = true
+            }
+        }
+        if (changed) {
+            prefs.saveIndexers(list)
+            list.firstOrNull { it.id == "nzbfinder" }?.let {
+                prefs.nzbFinderKey = it.apiKey
+            }
+        }
+    }
+
+    /**
+     * Refresh the per-source status lines from BridgeLogic's last
+     * outcomes. Called by the 1s refresher; never rebuilds rows, so
+     * inline editing is never disturbed.
+     */
+    private fun updateSourceStatusTexts() {
+        val byId = prefs.indexers().associateBy { it.id }
+        for ((id, textView) in indexerStatusTexts) {
+            val indexer = byId[id]
+            val typedKey = indexerKeyFields[id]?.text?.toString()?.trim()
+            textView.text = when {
+                indexer == null -> ""
+                typedKey.isNullOrEmpty() && indexer.apiKey.trim().isEmpty() ->
+                    "Status: not configured — no key"
+                !indexer.enabled -> "Status: switched off"
+                else -> "Status: " + statusLine(id)
+            }
+        }
+        if (::easynewsStatusText.isInitialized) {
+            easynewsStatusText.text = when {
+                !prefs.easynewsEnabled -> "Status: switched off"
+                prefs.easynewsUsername.trim().isEmpty() ||
+                    prefs.easynewsPassword.isEmpty() ->
+                    "Status: not configured — enter username and password, then Save"
+                else -> "Status: " + statusLine(Easynews.SOURCE_ID)
+            }
+        }
+    }
+
+    private fun statusLine(sourceId: String): String {
+        val status = BridgeLogic.statusOf(sourceId)
+            ?: return "not searched yet"
+        val ageMs = System.currentTimeMillis() - status.first
+        val age = when {
+            ageMs < 60_000 -> "just now"
+            ageMs < 60 * 60_000 -> "${ageMs / 60_000}m ago"
+            else -> "${ageMs / (60 * 60_000)}h ago"
+        }
+        return "${status.second} · $age"
     }
 
     /** Edit an existing indexer by id, or create a custom one when null. */
@@ -471,7 +614,6 @@ class MainActivity : Activity() {
                 }
                 prefs.saveIndexers(list)
                 if (existing?.id == "nzbfinder") {
-                    keyField.setText(apiKeyField.text.toString().trim())
                     prefs.nzbFinderKey = apiKeyField.text.toString().trim()
                 }
                 refreshIndexerRows()
@@ -488,12 +630,287 @@ class MainActivity : Activity() {
             .setPositiveButton("Delete") { _, _ ->
                 val list = prefs.indexers().filter { it.id != indexer.id }
                 prefs.saveIndexers(list)
-                if (indexer.id == "nzbfinder") {
-                    keyField.setText("")
-                    prefs.nzbFinderKey = ""
-                }
                 refreshIndexerRows()
                 toast("Deleted ${indexer.name}")
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    // ------------------------------------------------------------------
+    // NNTP provider list UI (fallback order: first = primary)
+    // ------------------------------------------------------------------
+
+    private fun refreshProviderRows() {
+        providerListLayout.removeAllViews()
+        val providers = prefs.nntpProviders()
+        if (providers.isEmpty()) {
+            providerListLayout.addView(TextView(this).apply {
+                text = "No providers yet. Add one if you play in NuVio."
+                textSize = 13f
+                alpha = 0.75f
+                setPadding(0, dp(4), 0, dp(4))
+            })
+            return
+        }
+        providers.forEachIndexed { index, provider ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(4), 0, dp(4))
+            }
+            val parsed = NntpConfig.parse(provider.serverString).server
+            val detail = when {
+                parsed == null -> "not usable yet — tap Edit"
+                parsed.username == "user" && parsed.password == "pass" ->
+                    "${parsed.host}:${parsed.port} · replace user:pass with your login"
+                else -> "${parsed.host}:${parsed.port} · ${parsed.connections} conn"
+            }
+            val orderLabel = if (index == 0) "primary" else "fallback ${index}"
+            val nameText = TextView(this).apply {
+                text = "${index + 1}. ${provider.name} ($orderLabel)\n$detail"
+                textSize = 14f
+            }
+            row.addView(
+                nameText,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            fun smallButton(text: String, enabled: Boolean, onClick: () -> Unit) {
+                val b = Button(this).apply {
+                    this.text = text
+                    isEnabled = enabled
+                    minWidth = 0
+                    minimumWidth = 0
+                    setPadding(dp(8), 0, dp(8), 0)
+                    setOnClickListener { onClick() }
+                }
+                row.addView(b)
+            }
+            smallButton("↑", index > 0) { moveProvider(provider.id, -1) }
+            smallButton("↓", index < providers.lastIndex) { moveProvider(provider.id, 1) }
+            val toggle = Switch(this)
+            toggle.isChecked = provider.enabled
+            toggle.setOnCheckedChangeListener { _, isChecked ->
+                val list = prefs.nntpProviders().toMutableList()
+                list.firstOrNull { it.id == provider.id }?.enabled = isChecked
+                prefs.saveNntpProviders(list)
+            }
+            row.addView(toggle)
+            smallButton("Edit", true) { showProviderDialog(provider.id, null) }
+            smallButton("Delete", true) { confirmDeleteProvider(provider) }
+            providerListLayout.addView(
+                row,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+    }
+
+    private fun moveProvider(id: String, delta: Int) {
+        val list = prefs.nntpProviders().toMutableList()
+        val from = list.indexOfFirst { it.id == id }
+        val to = from + delta
+        if (from < 0 || to !in list.indices) return
+        val item = list.removeAt(from)
+        list.add(to, item)
+        prefs.saveNntpProviders(list)
+        refreshProviderRows()
+    }
+
+    private fun onAddProvider() {
+        val presets = NntpProvider.presets()
+        val choices = presets.map { it.name } + "Custom provider…"
+        AlertDialog.Builder(this)
+            .setTitle("Add NNTP provider")
+            .setItems(choices.toTypedArray()) { _, which ->
+                if (which < presets.size) {
+                    showProviderDialog(null, presets[which])
+                } else {
+                    showProviderDialog(null, null)
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    /**
+     * Edit a provider by id, or create one (from a preset template when
+     * given). The dialog carries its own Test button: it proves the
+     * entered string + account against the real server from this phone.
+     * The password is never shown in results or logs.
+     */
+    private fun showProviderDialog(providerId: String?, preset: NntpProvider?) {
+        val existing = providerId?.let { id ->
+            prefs.nntpProviders().firstOrNull { it.id == id }
+        }
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(4))
+        }
+        fun dialogLabel(text: String) {
+            layout.addView(TextView(this).apply {
+                this.text = text
+                textSize = 13f
+                setTypeface(null, Typeface.BOLD)
+                setPadding(0, dp(10), 0, 0)
+            })
+        }
+        fun dialogField(hint: String, value: String, inputType: Int): EditText {
+            val et = EditText(this).apply {
+                this.hint = hint
+                this.inputType = inputType
+                isSingleLine = true
+                setText(value)
+            }
+            layout.addView(et)
+            return et
+        }
+
+        dialogLabel("Name")
+        val nameField = dialogField(
+            "e.g. Tweaknews", existing?.name ?: preset?.name ?: "",
+            InputType.TYPE_CLASS_TEXT
+        )
+        dialogLabel("Server (replace user:pass with your login)")
+        val serverField = dialogField(
+            "nntps://user:pass@news.example.com:563/10",
+            existing?.serverString ?: preset?.serverString ?: "",
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        )
+        val statusText = TextView(this).apply {
+            textSize = 13f
+            visibility = android.view.View.GONE
+            setPadding(0, dp(8), 0, 0)
+        }
+        val testButton = Button(this).apply { text = "Test this provider" }
+        layout.addView(testButton)
+        layout.addView(statusText)
+        val enabledSwitch = Switch(this).apply {
+            text = "Enabled"
+            isChecked = existing?.enabled ?: true
+            setPadding(0, dp(12), 0, 0)
+        }
+        layout.addView(enabledSwitch)
+
+        fun showStatus(text: String, isError: Boolean) {
+            statusText.text = text
+            statusText.setTextColor(if (isError) 0xFFB00020.toInt() else defaultTextColor)
+            statusText.visibility =
+                if (text.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
+        }
+
+        testButton.setOnClickListener {
+            val parse = NntpConfig.parse(serverField.text.toString())
+            val server = parse.server
+            when {
+                server == null -> showStatus(
+                    parse.error?.let { "Not usable yet: $it" }
+                        ?: "Enter a server first, e.g. ${NntpConfig.EXAMPLE}",
+                    isError = true
+                )
+                server.username == "user" && server.password == "pass" -> showStatus(
+                    "Replace user:pass in the server string with your real " +
+                        "provider login first.",
+                    isError = true
+                )
+                else -> {
+                    serverField.setText(server.toUrl())
+                    testButton.isEnabled = false
+                    showStatus(
+                        "Testing connection to ${server.host}:${server.port}…",
+                        isError = false
+                    )
+                    Thread {
+                        val result = NntpConfig.test(server)
+                        handler.post {
+                            if (isFinishing) return@post
+                            testButton.isEnabled = true
+                            val prefix = if (parse.notes.isEmpty()) {
+                                ""
+                            } else {
+                                parse.notes.joinToString("\n") + "\n"
+                            }
+                            showStatus(prefix + result.message, isError = !result.ok)
+                            LogBuffer.add(
+                                "NNTP test ${server.scheme}://${server.host}:" +
+                                    "${server.port} -> " +
+                                    if (result.ok) "OK" else "failed"
+                            )
+                        }
+                    }.start()
+                }
+            }
+        }
+
+        val scroll = ScrollView(this)
+        scroll.addView(layout)
+
+        AlertDialog.Builder(this)
+            .setTitle(
+                when {
+                    existing != null -> "Edit ${existing.name}"
+                    preset != null -> "Add ${preset.name}"
+                    else -> "Custom NNTP provider"
+                }
+            )
+            .setView(scroll)
+            .setPositiveButton("Save") { _, _ ->
+                val name = nameField.text.toString().trim()
+                val rawServer = serverField.text.toString()
+                if (name.isEmpty()) {
+                    toast("Name is required")
+                    return@setPositiveButton
+                }
+                // Store canonical when valid; keep as entered when not,
+                // so it can be fixed — streams skip unusable entries.
+                val parse = NntpConfig.parse(rawServer)
+                val stored = parse.server?.toUrl() ?: rawServer.trim()
+                val list = prefs.nntpProviders().toMutableList()
+                if (existing != null) {
+                    list.firstOrNull { it.id == existing.id }?.apply {
+                        this.name = name
+                        this.serverString = stored
+                        this.enabled = enabledSwitch.isChecked
+                    }
+                } else {
+                    // Reuse the preset id when free, so rows stay stable.
+                    val id = if (preset != null && list.none { it.id == preset.id }) {
+                        preset.id
+                    } else {
+                        newProviderId(name, list)
+                    }
+                    list.add(NntpProvider(id, name, stored, enabledSwitch.isChecked))
+                }
+                prefs.saveNntpProviders(list)
+                refreshProviderRows()
+                val server = parse.server
+                toast(
+                    when {
+                        server == null ->
+                            "Saved $name — but the server string is not usable yet"
+                        server.username == "user" && server.password == "pass" ->
+                            "Saved $name — replace user:pass with your login"
+                        parse.notes.isNotEmpty() ->
+                            "Saved $name (${parse.notes.joinToString("; ")})"
+                        else -> "Saved $name"
+                    }
+                )
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun confirmDeleteProvider(provider: NntpProvider) {
+        AlertDialog.Builder(this)
+            .setTitle("Delete ${provider.name}?")
+            .setMessage("Its login is removed from this phone. You can add it again later.")
+            .setPositiveButton("Delete") { _, _ ->
+                val list = prefs.nntpProviders().filter { it.id != provider.id }
+                prefs.saveNntpProviders(list)
+                refreshProviderRows()
+                toast("Deleted ${provider.name}")
             }
             .setNegativeButton("Cancel", null)
             .show()
@@ -504,137 +921,29 @@ class MainActivity : Activity() {
     // ------------------------------------------------------------------
 
     private fun loadSettings() {
-        val nzbfinder = prefs.indexers().firstOrNull { it.id == "nzbfinder" }
-        keyField.setText(nzbfinder?.apiKey ?: prefs.nzbFinderKey)
         val base = prefs.porntubeBase
         porntubeField.setText(if (base.isEmpty()) "" else "$base/manifest.json")
-        nntpField.setText(prefs.nntpServer)
-        if (prefs.nntpServer.trim().isNotEmpty()) {
-            val parse = NntpConfig.parse(prefs.nntpServer)
-            val server = parse.server
-            when {
-                server != null -> showNntpStatus(
-                    "Saved: ${server.masked()} — tap Test NNTP to verify the login.",
-                    isError = false
-                )
-                parse.error != null -> showNntpStatus(
-                    "Saved NNTP server is not usable: ${parse.error}",
-                    isError = true
-                )
-            }
-        }
+        easynewsUserField.setText(prefs.easynewsUsername)
+        easynewsPassField.setText(prefs.easynewsPassword)
+        easynewsSwitch.isChecked = prefs.easynewsEnabled
         portField.setText(prefs.port.toString())
         autostartSwitch.isChecked = prefs.autostart
     }
 
-    /** Returns false when an NNTP server is entered but not usable. */
-    private fun saveSettings(): Boolean {
-        // The NZBFinder key field is a shortcut editor for the NZBFinder
-        // indexer entry; the indexer list stays the source of truth.
-        val key = keyField.text.toString().trim()
-        prefs.nzbFinderKey = key
-        val list = prefs.indexers().toMutableList()
-        val nzbfinder = list.firstOrNull { it.id == "nzbfinder" }
-        if (nzbfinder != null) {
-            nzbfinder.apiKey = key
-        } else if (key.isNotEmpty()) {
-            list.add(
-                0,
-                Indexer("nzbfinder", "NZBFinder", "https://nzbfinder.ws/api", key, "6000", true)
-            )
-        }
-        prefs.saveIndexers(list)
+    private fun saveSettings() {
+        // Inline indexer key/category fields are the editors now.
+        saveInlineIndexerFields()
 
         prefs.porntubeBase = normalizePorntubeBase(porntubeField.text.toString())
 
-        // Validate/normalize the NNTP string. Valid: store the canonical
-        // form (what streams will carry) and say what was repaired.
-        // Invalid: keep it as entered so it can be fixed, show why, and
-        // streams go out without servers meanwhile.
-        val nntpRaw = nntpField.text.toString()
-        val nntpParse = NntpConfig.parse(nntpRaw)
-        val nntpServer = nntpParse.server
-        val nntpOk: Boolean
-        when {
-            nntpServer != null -> {
-                prefs.nntpServer = nntpServer.toUrl()
-                nntpField.setText(nntpServer.toUrl())
-                showNntpStatus(
-                    (listOf("Saved as ${nntpServer.masked()}") + nntpParse.notes)
-                        .joinToString("\n"),
-                    isError = false
-                )
-                nntpOk = true
-            }
-            nntpParse.error != null -> {
-                prefs.nntpServer = nntpRaw.trim()
-                showNntpStatus(
-                    "NNTP server not usable yet: ${nntpParse.error}",
-                    isError = true
-                )
-                nntpOk = false
-            }
-            else -> {
-                prefs.nntpServer = ""
-                showNntpStatus("", isError = false)
-                nntpOk = true
-            }
-        }
+        prefs.easynewsUsername = easynewsUserField.text.toString().trim()
+        prefs.easynewsPassword = easynewsPassField.text.toString()
+        prefs.easynewsEnabled = easynewsSwitch.isChecked
 
         val port = portField.text.toString().trim().toIntOrNull()
         prefs.port = if (port != null && port in 1024..65535) port else Prefs.DEFAULT_PORT
         portField.setText(prefs.port.toString())
         prefs.autostart = autostartSwitch.isChecked
-        return nntpOk
-    }
-
-    private fun showNntpStatus(text: String, isError: Boolean) {
-        nntpStatusText.text = text
-        nntpStatusText.setTextColor(
-            if (isError) 0xFFB00020.toInt() else defaultTextColor
-        )
-        nntpStatusText.visibility =
-            if (text.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
-    }
-
-    /**
-     * Prove the entered NNTP string + account against the real server
-     * from this phone, before NuVio ever sees it. The exact string being
-     * tested is saved (canonical form) so a pass means the saved value
-     * is the good one. The password is never shown or logged.
-     */
-    private fun onTestNntp() {
-        val parse = NntpConfig.parse(nntpField.text.toString())
-        val server = parse.server
-        if (server == null) {
-            showNntpStatus(
-                parse.error?.let { "NNTP server not usable yet: $it" }
-                    ?: "Enter an NNTP server first, e.g. ${NntpConfig.EXAMPLE}",
-                isError = true
-            )
-            return
-        }
-        prefs.nntpServer = server.toUrl()
-        nntpField.setText(server.toUrl())
-        testNntpButton.isEnabled = false
-        showNntpStatus(
-            "Testing connection to ${server.host}:${server.port}…",
-            isError = false
-        )
-        Thread {
-            val result = NntpConfig.test(server)
-            handler.post {
-                if (isFinishing) return@post
-                testNntpButton.isEnabled = true
-                val prefix =
-                    if (parse.notes.isEmpty()) "" else parse.notes.joinToString("\n") + "\n"
-                showNntpStatus(prefix + result.message, isError = !result.ok)
-                LogBuffer.add(
-                    "NNTP test ${server.scheme}://${server.host}:${server.port} -> " +
-                        if (result.ok) "OK" else "failed"
-                )
-            }
-        }.start()
     }
 
     // ------------------------------------------------------------------
@@ -739,5 +1048,7 @@ class MainActivity : Activity() {
             lastLogShown = shown
             logText.text = shown
         }
+
+        updateSourceStatusTexts()
     }
 }
