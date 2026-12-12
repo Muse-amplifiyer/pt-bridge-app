@@ -10,10 +10,11 @@ Newznab indexer you add) plus, optionally, Easynews itself:
    streams (searched by that item's title) appear with the other
    sources. Two source addons are supported.
 2. **Usenet Search (local)** — standalone search, no other addon needed.
-   Search any title in NuVio/VyseTV's search bar and every release from
-   every source (each indexer, plus Easynews if enabled) comes back as
-   its own item in one merged grid, with a preview screenshot when the
-   source provides one. Tap a release and it plays.
+   Search any title in NuVio/VyseTV's search bar and each source (each
+   indexer, plus Easynews if enabled) answers as its own catalog row;
+   every release is its own item, with a preview screenshot when the
+   source provides one. Open a row to browse that source as a grid;
+   tap a release and it plays.
 
 Why a phone: NZBFinder blocks cloud/datacenter IPs, so a hosted addon
 (Cloudflare Worker, VPS) can't reach it. Running on a spare phone at home,
@@ -73,7 +74,7 @@ but category `6000` is not available on Althub; see below.)
      login. See [NNTP server format](#nntp-server-format) below.
    - **Easynews search** (optional) — enter your Easynews username and
      password and switch on **Search Easynews too**. Easynews releases
-     then join the search grid, with direct downloads (no NZB). This is separate from the NNTP provider list; the same
+     then get their own Easynews catalog, with direct downloads (no NZB). This is separate from the NNTP provider list; the same
      account can be in both (search here, NZB fallback there).
      Credentials stay on this phone; playback auth travels in the
      stream's headers to your player, never in the download URL.
@@ -95,12 +96,15 @@ but category `6000` is not available on Althub; see below.)
    `…/search/manifest.json`) — no Wi-Fi address needed. A TV or
    another phone still uses the LAN address above.
 7. Use it:
-   - **Search**: type any title in the search bar → releases from all
-     sources in one grid (source, size and date on each item, preview
-     screenshot when the source provides one) → tap one to play.
-     **After updating the app, restart the client or remove and
-     re-add the Usenet Search addon once** so the client refreshes
-     its manifest and picks up the grid layout.
+   - **Search**: type any title in the search bar → one row per
+     source (source, size and date on each item, preview screenshot
+     when the source provides one); open a row's title to browse that
+     source as a full grid → tap a release to play. The catalog list
+     follows your Search switches, so **after updating the app — or
+     changing which sources are enabled for Search — restart the
+     client or remove and re-add the Usenet Search addon once** so
+     the client refreshes its manifest and picks up the per-source
+     catalogs.
    - **Bridge**: open an item from either source addon → Usenet
      streams from every enabled indexer appear, named by indexer,
      alongside that addon's own streams.
@@ -218,8 +222,10 @@ scheme  login       hostname     port connections
   `📦 packed — may not stream`. In Usenet Search, tapping a packed
   release still returns it with that label — pick a release whose
   title names a container (`MP4`/`MKV`/…) instead.
-- The app shows a **debug URL** like
-  `http://192.168.1.50:8977/<token>/search/debug/search?q=example`.
+- The app shows a **debug search URL** (with a **Copy debug search
+  URL** button) like
+  `http://192.168.1.50:8977/<token>/debug/search?q=example`
+  (loopback address when the phone has no Wi-Fi IP).
   Open it in a browser: per indexer, `capsStatus: 200` plus
   `rawCount` (everything returned, up to `searchLimit: 100`) and
   `relevantCount`/`count` (what survived relevance filtering) means
@@ -245,7 +251,8 @@ scheme  login       hostname     port connections
   including which source it routed to and whether each source URL is
   configured (booleans only — counts and statuses, no secrets, no URLs).
   Item ids can be huge, so you don't have to type one: the app shows a
-  **Last stream debug** summary (routed source, where the title came
+  **Last stream debug** summary (PT Bridge addon only — for Usenet
+  Search use the debug search URL above) (routed source, where the title came
   from, the queries searched, per-indexer counts, and the reason when
   zero streams came back) with a **Copy last stream debug** button, and
   `/<token>/debug/last.json` serves the same diagnostics for the most
@@ -255,8 +262,14 @@ scheme  login       hostname     port connections
   debug, versus `"meta"` when it asked the source addon).
 - **Recent requests** in the app logs every addon request. Long item
   ids are truncated so lines stay readable, zero-stream lines carry
-  the reason (e.g. `-> 0 streams (no indexer hits)`), the log text is
-  selectable, and **Copy log** copies the whole log.
+  the reason (e.g. `-> 0 streams (no indexer hits)`), search lines
+  name the catalog (`search catalog usenet-nzbfinder q=…`), and
+  poster/screenshot fetches are logged (`poster -> 200`,
+  `img -> 200 (proxied screenshot)`) — first fetch per search, then
+  every 25th, so the log doesn't flood. If a search shows no
+  posters and no `poster`/`img` lines appear after it, the client
+  isn't fetching the images at all. The log text is selectable, and
+  **Copy log** copies the whole log.
 - No releases from a source means it returned nothing relevant (or
   errored / rate-limited) for that title — check its status line. A 429
   puts that indexer in a 10-minute cooldown; the others keep working.
@@ -317,12 +330,14 @@ scheme  login       hostname     port connections
   streamable streams preferred, packed hidden or labelled → Stremio
   NZB streams, named per indexer, carrying all enabled NNTP providers
   as fallbacks.
-- Usenet Search addon: search catalog queries every Search-enabled
-  indexer (its Search category, default all categories) and Easynews,
-  if enabled, with your typed title; relevant releases from all
-  sources merge into one grid of movie items (relevance order,
-  clearly identical releases deduped, total capped with per-source
-  fairness). Each item's poster is the source's preview screenshot
+- Usenet Search addon: the manifest declares one search catalog per
+  Search-enabled source (each indexer, plus Easynews if enabled),
+  built from your current settings; a catalog query searches only
+  that source (its Search category, default all categories) with
+  your typed title and returns its relevant releases as movie items
+  in relevance order, capped at 50. (The old merged catalog id is
+  still answered for clients holding a stale manifest.) Each
+  item's poster is the source's preview screenshot
   when it provides one, fetched through the app's image proxy
   (`/{token}/img/{id}`) so upstream URLs — which can embed keys or
   need account auth — never reach the client; images cache in memory

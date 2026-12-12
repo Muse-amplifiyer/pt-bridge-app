@@ -46,7 +46,7 @@ import java.util.concurrent.TimeUnit
  */
 object BridgeLogic {
 
-    const val VERSION = "1.4.0"
+    const val VERSION = "1.4.1"
 
     // Indexers ask for a User-Agent that represents the application.
     private const val UA_APP = "pt-bridge-app/1.4.0"
@@ -633,7 +633,45 @@ object BridgeLogic {
         return o
     }
 
-    fun searchManifestJson(host: String?, token: String): JSONObject {
+    /**
+     * Host to build client-visible URLs (posters, logo) against:
+     * the request's Host header when present, else the address the
+     * client actually connected to (socket local address + server
+     * port — LAN IP for another device, 127.0.0.1 same-device),
+     * else loopback. Never empty, so poster URLs are never omitted.
+     */
+    internal fun effectiveHost(
+        hostHeader: String?,
+        localAddress: String?,
+        port: Int
+    ): String {
+        val header = hostHeader?.trim().orEmpty()
+        if (header.isNotEmpty()) return header
+        val local = localAddress?.trim().orEmpty()
+        if (local.isNotEmpty()) {
+            return if (local.contains(':') && !local.startsWith("[")) {
+                "[$local]:$port"
+            } else {
+                "$local:$port"
+            }
+        }
+        return "127.0.0.1:$port"
+    }
+
+    /**
+     * Search manifest, built from current settings: ONE catalog per
+     * search-enabled source (catalog id "usenet-{sourceId}", named
+     * after the source), so clients group results by source — one
+     * row per indexer, opening a row shows that source's grid. The
+     * old merged catalog id "usenet-search" is still answered by the
+     * catalog handler for clients holding a stale manifest; with no
+     * source configured yet it is also the only catalog declared, so
+     * the addon stays installable before setup. Changing the source
+     * switches changes this list — clients need a manifest refresh
+     * (restart or remove/re-add) to see it.
+     */
+    fun searchManifestJson(prefs: Prefs, host: String, token: String): JSONObject {
+        val sources = searchSources(prefs)
         val o = JSONObject()
         o.put("id", "local.ptsearch")
         o.put("version", VERSION)
@@ -641,32 +679,56 @@ object BridgeLogic {
         o.put(
             "description",
             "Search your Usenet indexers (and Easynews) straight from the " +
-                "search bar. Every release is its own item, with a " +
-                "preview screenshot when the source provides one. " +
-                "Hosted on your spare phone — add indexers in the " +
-                "PT Bridge app."
+                "search bar. One catalog per source; every release is " +
+                "its own item, with a preview screenshot when the " +
+                "source provides one. Hosted on your spare phone — " +
+                "add indexers in the PT Bridge app."
         )
-        if (!host.isNullOrEmpty()) {
-            o.put("logo", "http://$host/$token/search/poster/nzbfinder.png")
-        }
+        val logoSource = sources.firstOrNull()?.first ?: "nzbfinder"
+        o.put("logo", "http://$host/$token/search/poster/$logoSource.png")
         o.put("resources", JSONArray(listOf("catalog", "meta", "stream")))
         o.put("types", JSONArray(listOf("movie")))
         o.put("idPrefixes", JSONArray(listOf("ptsearch")))
-        val extra = JSONArray()
-        val searchExtra = JSONObject()
-        searchExtra.put("name", "search")
-        searchExtra.put("isRequired", true)
-        extra.put(searchExtra)
-        val catalog = JSONObject()
-        catalog.put("type", "movie")
-        catalog.put("id", "usenet-search")
-        catalog.put("name", "Usenet Indexers")
-        catalog.put("extra", extra)
-        o.put("catalogs", JSONArray(listOf(catalog)))
+        o.put(
+            "catalogs",
+            searchCatalogs(
+                sources.ifEmpty { listOf("search" to "Usenet Indexers") }
+            )
+        )
         val hints = JSONObject()
         hints.put("configurable", false)
         o.put("behaviorHints", hints)
         return o
+    }
+
+    /** Search-enabled sources as (sourceId, display name), in order. */
+    internal fun searchSources(prefs: Prefs): List<Pair<String, String>> {
+        val sources = prefs.searchIndexers()
+            .map { it.id to it.name }
+            .toMutableList()
+        if (prefs.easynewsSearchReady()) {
+            sources.add(Easynews.SOURCE_ID to Easynews.SOURCE_NAME)
+        }
+        return sources
+    }
+
+    /** Catalog objects for the search manifest, one per source. */
+    internal fun searchCatalogs(
+        sources: List<Pair<String, String>>
+    ): JSONArray {
+        val catalogs = JSONArray()
+        for ((sourceId, name) in sources) {
+            val searchExtra = JSONObject()
+            searchExtra.put("name", "search")
+            searchExtra.put("isRequired", true)
+            val catalog = JSONObject()
+            catalog.put("type", "movie")
+            catalog.put("id", "usenet-$sourceId")
+            catalog.put("name", name)
+            catalog.put("extra", JSONArray(listOf(searchExtra)))
+            catalogs.put(catalog)
+        }
+        return catalogs
     }
 
     // ------------------------------------------------------------------
@@ -1459,14 +1521,16 @@ object BridgeLogic {
     }
 
     // ------------------------------------------------------------------
-    // Usenet Search addon: search bar -> one movie item per release,
-    // merged across sources into a poster grid (preview screenshot
-    // via ImageProxy when the source provides one, generated source
-    // art otherwise). Tapping a release requests its stream: the
-    // exact NZB, fileIdx resolved.
+    // Usenet Search addon: search bar -> one catalog per source,
+    // one movie item per release (preview screenshot via ImageProxy
+    // when the source provides one, generated source art otherwise).
+    // Tapping a release requests its stream: the exact NZB, fileIdx
+    // resolved. The pre-1.4.1 merged catalog id "usenet-search" is
+    // still answered (all sources merged) for stale-manifest clients.
     // ------------------------------------------------------------------
 
     private const val SEARCH_GRID_CAP = 100
+    private const val SEARCH_SOURCE_CAP = 50
 
     // Release id -> catalog meta preview, so the meta endpoint can
     // answer without re-searching. Display fields only, no secrets
@@ -1565,7 +1629,7 @@ object BridgeLogic {
         title: String,
         overviewParts: List<String>,
         imageId: String,
-        host: String?,
+        host: String,
         token: String,
         releasedIso: String?
     ): JSONObject {
@@ -1573,19 +1637,22 @@ object BridgeLogic {
         meta.put("id", id)
         meta.put("type", "movie")
         meta.put("name", title)
-        if (!host.isNullOrEmpty()) {
-            if (imageId.isNotEmpty()) {
-                val imageUrl = "http://$host/$token/img/$imageId"
-                meta.put("poster", imageUrl)
-                meta.put("background", imageUrl)
-                meta.put("posterShape", "landscape")
-            } else {
-                meta.put(
-                    "poster",
-                    "http://$host/$token/search/poster/$sourceId.png"
-                )
-                meta.put("posterShape", "poster")
-            }
+        // Poster is never omitted: the server passes an effective
+        // host (Host header, else the socket's local address), and
+        // loopback is the last-resort fallback. A tile with no
+        // poster field at all renders blank in clients.
+        val effectiveHost = host.ifEmpty { "127.0.0.1" }
+        if (imageId.isNotEmpty()) {
+            val imageUrl = "http://$effectiveHost/$token/img/$imageId"
+            meta.put("poster", imageUrl)
+            meta.put("background", imageUrl)
+            meta.put("posterShape", "landscape")
+        } else {
+            meta.put(
+                "poster",
+                "http://$effectiveHost/$token/search/poster/$sourceId.png"
+            )
+            meta.put("posterShape", "poster")
         }
         val description = (listOf(sourceName) + overviewParts)
             .filter { it.isNotEmpty() }
@@ -1602,17 +1669,28 @@ object BridgeLogic {
         return meta
     }
 
+    /**
+     * One source's search catalog ("usenet-{sourceId}"), or — for
+     * the legacy merged catalog id "usenet-search" — every source
+     * merged. An unknown/disabled source id answers empty.
+     */
     fun handleSearchCatalog(
         prefs: Prefs,
+        catalogId: String,
         query: String,
-        host: String?,
+        host: String,
         token: String
     ): JSONObject {
         val metas = JSONArray()
         val q = query.trim()
         if (q.isEmpty()) return JSONObject().put("metas", metas)
-        val indexers = prefs.searchIndexers()
-        val easynewsReady = prefs.easynewsSearchReady()
+        val sourceFilter = catalogId.removePrefix("usenet-")
+            .takeIf { it.isNotEmpty() && it != "search" }
+        val indexers = prefs.searchIndexers().filter {
+            sourceFilter == null || it.id == sourceFilter
+        }
+        val easynewsReady = prefs.easynewsSearchReady() &&
+            (sourceFilter == null || sourceFilter == Easynews.SOURCE_ID)
         if (indexers.isEmpty() && !easynewsReady) {
             return JSONObject().put("metas", metas)
         }
@@ -1907,7 +1985,12 @@ object BridgeLogic {
             }
         }
 
-        for (candidate in mergeSearchCandidates(candidates)) {
+        val cap = if (sourceFilter == null) {
+            SEARCH_GRID_CAP
+        } else {
+            SEARCH_SOURCE_CAP
+        }
+        for (candidate in mergeSearchCandidates(candidates, cap)) {
             metas.put(candidate.meta)
         }
         return JSONObject().put("metas", metas)
@@ -1930,10 +2013,14 @@ object BridgeLogic {
      * best. Display fields come from the in-memory preview when
      * present, else from the self-contained id payload (restart).
      */
+    /** Source id of a well-formed release id, else null (for logs). */
+    internal fun searchReleaseSourceId(id: String): String? =
+        parseReleaseId(id)?.first
+
     fun handleSearchMeta(
         prefs: Prefs,
         id: String,
-        host: String?,
+        host: String,
         token: String
     ): JSONObject {
         val parsed = parseReleaseId(id)
@@ -2010,23 +2097,50 @@ object BridgeLogic {
         return JSONObject().put("meta", meta)
     }
 
-    fun handleSearchStream(prefs: Prefs, videoId: String): JSONObject {
-        val empty = JSONObject().put("streams", JSONArray())
+    /** Search stream answer plus, when empty, why (for the log). */
+    data class SearchStreamResult(
+        val body: JSONObject,
+        val reason: String? = null
+    )
+
+    /**
+     * Shape check for a release id, before any source lookup:
+     * "ptsearch:{sourceId}:rel:{base64url(payload)}". The video id
+     * in meta is the meta id itself, so a stream request for either
+     * lands here unchanged. Returns the failure reason, or null.
+     */
+    internal fun searchStreamShapeError(videoId: String): String? {
         val parts = videoId.split(':')
-        if (parts.size != 4 || parts[0] != "ptsearch" || parts[2] != "rel") return empty
-        val payload = unb64url(parts[3]) ?: return empty
+        if (parts.size != 4 || parts[0] != "ptsearch" || parts[2] != "rel") {
+            return "bad id shape"
+        }
+        if (unb64url(parts[3]) == null) return "bad payload encoding"
+        return null
+    }
+
+    fun handleSearchStream(prefs: Prefs, videoId: String): SearchStreamResult {
+        fun empty(reason: String) = SearchStreamResult(
+            JSONObject().put("streams", JSONArray()), reason
+        )
+        searchStreamShapeError(videoId)?.let { return empty(it) }
+        val parts = videoId.split(':')
+        val payload = unb64url(parts[3]) ?: return empty("bad payload encoding")
 
         // Easynews: direct HTTPS download, auth in stream headers.
         if (parts[1] == Easynews.SOURCE_ID) {
-            if (!payload.startsWith("e:")) return empty
-            if (!prefs.easynewsSearchReady()) return empty
+            if (!payload.startsWith("e:")) return empty("payload mismatch")
+            if (!prefs.easynewsSearchReady()) {
+                return empty("Easynews not configured")
+            }
             val data = try {
                 JSONObject(payload.substring(2))
             } catch (e: Exception) {
-                return empty
+                return empty("payload parse failed")
             }
             val downloadUrl = data.optString("u")
-            if (!downloadUrl.startsWith("https://")) return empty
+            if (!downloadUrl.startsWith("https://")) {
+                return empty("no download URL in payload")
+            }
             val filename = data.optString("t").ifEmpty { "Easynews release" }
             val sizeBytes = data.optLong("s", 0L)
             val auth = Easynews.authHeader(
@@ -2052,11 +2166,16 @@ object BridgeLogic {
             hints.put("proxyHeaders", proxyHeaders)
             stream.put("behaviorHints", hints)
             stream.put("headers", requestHeaders)
-            return JSONObject().put("streams", JSONArray(listOf(stream)))
+            return SearchStreamResult(
+                JSONObject().put("streams", JSONArray(listOf(stream)))
+            )
         }
 
-        val indexer = prefs.indexers().firstOrNull { it.id == parts[1] } ?: return empty
-        if (indexer.apiKey.trim().isEmpty()) return empty
+        val indexer = prefs.indexers().firstOrNull { it.id == parts[1] }
+            ?: return empty("unknown source")
+        if (indexer.apiKey.trim().isEmpty()) {
+            return empty("indexer key missing")
+        }
 
         val nzbUrl: String
         val refKey: String
@@ -2068,7 +2187,7 @@ object BridgeLogic {
                 val data = try {
                     JSONObject(payload.substring(2))
                 } catch (e: Exception) {
-                    return empty
+                    return empty("payload parse failed")
                 }
                 val guid = data.optString("g").trim()
                 val url = data.optString("u").trim()
@@ -2085,13 +2204,13 @@ object BridgeLogic {
                         nzbUrl = url
                         refKey = indexer.id + "|" + url
                     }
-                    else -> return empty
+                    else -> return empty("no guid or URL in payload")
                 }
             }
             // Legacy payloads from the series/episode layout.
             payload.startsWith("g:") -> {
                 val guid = payload.substring(2)
-                if (guid.isEmpty()) return empty
+                if (guid.isEmpty()) return empty("no guid in payload")
                 nzbUrl = indexer.apiUrl.trim().trimEnd('/') +
                     "?t=get&id=" + enc(guid) + "&apikey=" + enc(indexer.apiKey.trim())
                 refKey = indexer.id + "|" + guid
@@ -2099,17 +2218,21 @@ object BridgeLogic {
             }
             payload.startsWith("u:") -> {
                 nzbUrl = payload.substring(2)
-                if (!nzbUrl.startsWith("http")) return empty
+                if (!nzbUrl.startsWith("http")) {
+                    return empty("no URL in payload")
+                }
                 refKey = indexer.id + "|" + nzbUrl
                 fallbackTitle = "Usenet release"
             }
-            else -> return empty
+            else -> return empty("payload mismatch")
         }
 
         val item = itemByRef[refKey]
         val resolution = resolveNzbFile(nzbUrl)
         // He tapped this exact release: return it even when packed,
         // but label it. A transient NZB fetch failure stays unlabelled.
+        // Same stream shape as the Bridge addon (name/title/nzbUrl/
+        // fileIdx when resolved/servers; never fileMustInclude).
         val stream = streamJson(
             name = indexer.name,
             item = item,
@@ -2119,7 +2242,9 @@ object BridgeLogic {
             fallbackTitle = fallbackTitle,
             packedLabel = resolution.packedLabel
         )
-        return JSONObject().put("streams", JSONArray(listOf(stream)))
+        return SearchStreamResult(
+            JSONObject().put("streams", JSONArray(listOf(stream)))
+        )
     }
 
     private fun b64url(s: String): String =

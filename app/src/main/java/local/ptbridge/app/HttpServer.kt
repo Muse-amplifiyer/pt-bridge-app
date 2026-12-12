@@ -16,7 +16,8 @@ import java.util.concurrent.Executors
  *   /{token}/manifest.json                        PT Bridge
  *   /{token}/stream/{type}/{id}.json              type: movie or Porn
  *   /{token}/search/manifest.json                 Usenet Search (standalone)
- *   /{token}/search/catalog/movie/usenet-search/search={q}.json
+ *   /{token}/search/catalog/movie/usenet-{source}/search={q}.json
+ *   /{token}/search/catalog/movie/usenet-search/search={q}.json (legacy merged)
  *   /{token}/search/meta/movie/{id}.json
  *   /{token}/search/stream/movie/{id}.json
  *   /{token}/search/poster/{indexerId}.png        generated source art
@@ -36,6 +37,31 @@ class HttpServer(
     private var serverSocket: ServerSocket? = null
     private var acceptThread: Thread? = null
     private val pool = Executors.newCachedThreadPool()
+
+    // Image-request log counters, reset on each search catalog.
+    // A grid can fetch dozens of tiles; logging every one would
+    // flood the 50-line log and bury catalog/meta/stream lines.
+    // First request of each kind (plus every 25th) is logged, so a
+    // log paste still shows whether the client fetches images.
+    private val posterLogCount =
+        java.util.concurrent.atomic.AtomicInteger(0)
+    private val imgLogCount =
+        java.util.concurrent.atomic.AtomicInteger(0)
+
+    private fun resetImageLogCounters() {
+        posterLogCount.set(0)
+        imgLogCount.set(0)
+    }
+
+    private fun logImageRequest(
+        counter: java.util.concurrent.atomic.AtomicInteger,
+        message: String
+    ) {
+        val n = counter.incrementAndGet()
+        if (n == 1 || n % 25 == 0) {
+            LogBuffer.add(if (n == 1) message else "$message (x$n)")
+        }
+    }
 
     fun start(): Boolean {
         return try {
@@ -95,7 +121,14 @@ class HttpServer(
             }
             val method = parts[0].uppercase()
             val target = parts[1]
-            val host = parseHost(headerText)
+            // Poster/logo URLs are built against this host; fall
+            // back to the address the client connected to when the
+            // Host header is missing, so they are never omitted.
+            val host = BridgeLogic.effectiveHost(
+                parseHost(headerText),
+                socket.localAddress?.hostAddress,
+                port
+            )
             when (method) {
                 "OPTIONS" -> respond(socket, 204, "text/plain", "", false)
                 "GET" -> route(socket, target, host, headOnly = false)
@@ -142,7 +175,7 @@ class HttpServer(
         return null
     }
 
-    private fun route(socket: Socket, target: String, host: String?, headOnly: Boolean) {
+    private fun route(socket: Socket, target: String, host: String, headOnly: Boolean) {
         val qIndex = target.indexOf('?')
         val path = if (qIndex >= 0) target.substring(0, qIndex) else target
         val queryString = if (qIndex >= 0) target.substring(qIndex + 1) else ""
@@ -236,15 +269,22 @@ class HttpServer(
                 LogBuffer.add("search manifest.json -> 200")
                 respond(
                     socket, 200, "application/json",
-                    BridgeLogic.searchManifestJson(host, token).toString(), headOnly
+                    BridgeLogic.searchManifestJson(prefs, host, token).toString(),
+                    headOnly
                 )
             }
 
             isSearchCatalog(rest) -> {
+                val catalogId = searchCatalogId(rest)
                 val query = catalogSearchQuery(rest)
-                val body = BridgeLogic.handleSearchCatalog(prefs, query, host, token)
+                val body = BridgeLogic.handleSearchCatalog(
+                    prefs, catalogId, query, host, token
+                )
                 val count = body.optJSONArray("metas")?.length() ?: 0
-                LogBuffer.add("search catalog q=$query -> $count releases")
+                LogBuffer.add(
+                    "search catalog $catalogId q=$query -> $count releases"
+                )
+                resetImageLogCounters()
                 respond(socket, 200, "application/json", body.toString(), headOnly)
             }
 
@@ -256,7 +296,14 @@ class HttpServer(
                 rest[3].endsWith(".json") -> {
                 val id = Uri.decode(rest[3].removeSuffix(".json"))
                 val body = BridgeLogic.handleSearchMeta(prefs, id, host, token)
-                LogBuffer.add("search meta -> release")
+                val source = BridgeLogic.searchReleaseSourceId(id)
+                LogBuffer.add(
+                    if (source != null) {
+                        "search meta ($source) -> release"
+                    } else {
+                        "search meta -> bad id shape"
+                    }
+                )
                 respond(socket, 200, "application/json", body.toString(), headOnly)
             }
 
@@ -264,10 +311,18 @@ class HttpServer(
                 (rest[2] == "movie" || rest[2] == "series") &&
                 rest[3].endsWith(".json") -> {
                 val id = Uri.decode(rest[3].removeSuffix(".json"))
-                val body = BridgeLogic.handleSearchStream(prefs, id)
-                val count = body.optJSONArray("streams")?.length() ?: 0
-                LogBuffer.add("search stream -> $count streams")
-                respond(socket, 200, "application/json", body.toString(), headOnly)
+                val result = BridgeLogic.handleSearchStream(prefs, id)
+                val count = result.body.optJSONArray("streams")?.length() ?: 0
+                val reason = if (count == 0 && result.reason != null) {
+                    " (${result.reason})"
+                } else {
+                    ""
+                }
+                LogBuffer.add("search stream -> $count streams$reason")
+                respond(
+                    socket, 200, "application/json",
+                    result.body.toString(), headOnly
+                )
             }
 
             rest.size == 3 && rest[0] == "search" && rest[1] == "poster" &&
@@ -279,6 +334,7 @@ class HttpServer(
                     prefs.indexers().firstOrNull { it.id == indexerId }?.name
                         ?: indexerId
                 }
+                logImageRequest(posterLogCount, "poster -> 200")
                 respondBytes(
                     socket, 200, "image/png", Poster.png(indexerId, name),
                     headOnly, cacheControl = "private, max-age=86400"
@@ -290,8 +346,16 @@ class HttpServer(
             // failed images fall back to generated source art so the
             // grid never shows a broken tile.
             rest.size == 2 && rest[0] == "img" -> {
-                val image = ImageProxy.serve(prefs, rest[1])
-                    ?: ImageProxy.fallbackPoster(rest[1])
+                val proxied = ImageProxy.serve(prefs, rest[1])
+                val image = proxied ?: ImageProxy.fallbackPoster(rest[1])
+                logImageRequest(
+                    imgLogCount,
+                    if (proxied != null) {
+                        "img -> 200 (proxied screenshot)"
+                    } else {
+                        "img -> 200 (fallback art)"
+                    }
+                )
                 respondBytes(
                     socket, 200, image.contentType, image.bytes,
                     headOnly, cacheControl = "private, max-age=86400"
@@ -314,24 +378,31 @@ class HttpServer(
 
     /**
      * Catalog shapes (movie is current; series kept as an alias for
-     * clients still holding the old manifest):
-     *   search/catalog/movie/usenet-search/search={q}.json
-     *   search/catalog/movie/usenet-search.json        (no query -> empty)
+     * clients still holding the old manifest). One catalog per
+     * source ("usenet-{sourceId}"); "usenet-search" is the legacy
+     * merged catalog, still answered for stale-manifest clients:
+     *   search/catalog/movie/usenet-nzbfinder/search={q}.json
+     *   search/catalog/movie/usenet-nzbfinder.json  (no query -> empty)
      */
     private fun isSearchCatalog(rest: List<String>): Boolean {
         if (rest.size == 5) {
             return rest[0] == "search" && rest[1] == "catalog" &&
                 (rest[2] == "movie" || rest[2] == "series") &&
-                rest[3] == "usenet-search" &&
+                rest[3].startsWith("usenet-") &&
                 rest[4].endsWith(".json")
         }
         if (rest.size == 4) {
             return rest[0] == "search" && rest[1] == "catalog" &&
                 (rest[2] == "movie" || rest[2] == "series") &&
-                rest[3] == "usenet-search.json"
+                rest[3].removeSuffix(".json").startsWith("usenet-") &&
+                rest[3].endsWith(".json")
         }
         return false
     }
+
+    /** Catalog id from a catalog path (see isSearchCatalog). */
+    private fun searchCatalogId(rest: List<String>): String =
+        if (rest.size == 5) rest[3] else rest[3].removeSuffix(".json")
 
     /** Pull search=... out of the catalog extras segment, any arg order. */
     private fun catalogSearchQuery(rest: List<String>): String {

@@ -32,7 +32,7 @@ import android.widget.Toast
  * indexer keys never leave this phone except to the indexers themselves.
  *
  * Two addons are hosted: PT Bridge (source item -> NZB streams) and
- * Usenet Search (search bar -> merged release grid).
+ * Usenet Search (search bar -> one catalog per source).
  */
 class MainActivity : Activity() {
 
@@ -264,12 +264,15 @@ class MainActivity : Activity() {
             copyUrl(loopbackSearchManifestUrl(), "Usenet Search (same device)")
         }
         note(
-            "Install both. Search any title in NuVio/VyseTV and every " +
-                "release is its own item in one grid, with a preview " +
-                "screenshot when the source provides one; tap a " +
-                "release to play it. After updating the app, restart " +
-                "the client or remove and re-add the Usenet Search " +
-                "addon once so it picks up the new layout."
+            "Install both. Search any title in NuVio/VyseTV and each " +
+                "source answers as its own row (one per indexer, plus " +
+                "Easynews if enabled); every release is its own item " +
+                "with a preview screenshot when the source provides " +
+                "one — open a row to browse that source as a grid, " +
+                "tap a release to play it. After updating the app, " +
+                "restart the client or remove and re-add the Usenet " +
+                "Search addon once so it picks up the per-source " +
+                "catalogs."
         )
 
         label("Indexers", 18)
@@ -345,10 +348,11 @@ class MainActivity : Activity() {
 
         label("Easynews search", 18)
         note(
-            "Also search Easynews itself: its releases join the search " +
-                "grid, with direct downloads (no NZB). This is " +
-                "separate from the provider list above — the same account " +
-                "can be in both. Credentials stay on this phone."
+            "Also search Easynews itself: its releases get their own " +
+                "Easynews catalog, with direct downloads (no NZB). " +
+                "This is separate from the provider list above — the " +
+                "same account can be in both. Credentials stay on " +
+                "this phone."
         )
         easynewsUserField = field(
             "Easynews username",
@@ -415,13 +419,26 @@ class MainActivity : Activity() {
         }
         note("The token is the random part of the URLs; it keeps other devices on your Wi-Fi out.")
 
-        label("Debug URL (test indexers in a browser)")
+        label("Debug search URL (test indexers in a browser)")
         debugUrlText = TextView(this).apply {
             textSize = 12f
             typeface = Typeface.MONOSPACE
             setTextIsSelectable(true)
         }
         add(debugUrlText, 4)
+        note(
+            "Open it in a browser to see per-source counts (including " +
+                "how many results carried a preview screenshot). " +
+                "Change q=example to any title. This is the Usenet " +
+                "Search diagnostic."
+        )
+        button("Copy debug search URL", 8) {
+            copyText(
+                "PT Bridge debug search URL",
+                debugSearchUrl(),
+                "Debug search URL copied"
+            )
+        }
         label("Last stream debug URL (most recent item request)", 10)
         lastDebugUrlText = TextView(this).apply {
             textSize = 12f
@@ -447,6 +464,11 @@ class MainActivity : Activity() {
         }
 
         label("Last stream debug", 18)
+        note(
+            "Covers the PT Bridge addon only (most recent item " +
+                "request). For Usenet Search, use the debug search " +
+                "URL above and the Recent requests log."
+        )
         lastStreamText = TextView(this).apply {
             textSize = 12f
             typeface = Typeface.MONOSPACE
@@ -1617,6 +1639,17 @@ class MainActivity : Activity() {
     private fun loopbackSearchManifestUrl(): String =
         "${loopbackBaseUrl()}/search/manifest.json"
 
+    // Debug URLs use the LAN address when there is one, else
+    // loopback — so they are always shown and copyable, including
+    // same-device use with Wi-Fi off.
+    private fun debugBaseUrl(): String = baseUrl() ?: loopbackBaseUrl()
+
+    private fun debugSearchUrl(): String =
+        "${debugBaseUrl()}/debug/search?q=example"
+
+    private fun lastDebugUrl(): String =
+        "${debugBaseUrl()}/debug/last.json"
+
     private fun copyText(clipLabel: String, text: String, toastText: String) {
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText(clipLabel, text))
@@ -1691,22 +1724,8 @@ class MainActivity : Activity() {
         setTextIfChanged(searchUrlText, searchManifestUrl() ?: noWifi)
         setTextIfChanged(bridgeLoopbackUrlText, loopbackBridgeManifestUrl())
         setTextIfChanged(searchLoopbackUrlText, loopbackSearchManifestUrl())
-        setTextIfChanged(
-            debugUrlText,
-            if (ip != null) {
-                "http://$ip:$port/${prefs.token()}/search/debug/search?q=example"
-            } else {
-                "—"
-            }
-        )
-        setTextIfChanged(
-            lastDebugUrlText,
-            if (ip != null) {
-                "http://$ip:$port/${prefs.token()}/debug/last.json"
-            } else {
-                "—"
-            }
-        )
+        setTextIfChanged(debugUrlText, debugSearchUrl())
+        setTextIfChanged(lastDebugUrlText, lastDebugUrl())
 
         val log = LogBuffer.snapshot().joinToString("\n")
         val shown = if (log.isEmpty()) "(no requests yet)" else log

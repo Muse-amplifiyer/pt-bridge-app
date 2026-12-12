@@ -1,0 +1,117 @@
+package local.ptbridge.app
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.Base64
+
+/**
+ * Per-source search catalogs (v1.4.1): manifest catalog shape,
+ * poster host fallback, and release-id shape diagnostics.
+ */
+class SearchCatalogTest {
+
+    @Test
+    fun oneCatalogPerSourceWithSearchExtra() {
+        val catalogs = BridgeLogic.searchCatalogs(
+            listOf(
+                "nzbfinder" to "NZBFinder",
+                "crawler" to "Usenet-Crawler",
+                "easynews" to "Easynews"
+            )
+        )
+        assertEquals(3, catalogs.length())
+        val first = catalogs.getJSONObject(0)
+        assertEquals("movie", first.getString("type"))
+        assertEquals("usenet-nzbfinder", first.getString("id"))
+        assertEquals("NZBFinder", first.getString("name"))
+        val extra = first.getJSONArray("extra").getJSONObject(0)
+        assertEquals("search", extra.getString("name"))
+        assertTrue(extra.getBoolean("isRequired"))
+        assertEquals(
+            "usenet-easynews",
+            catalogs.getJSONObject(2).getString("id")
+        )
+    }
+
+    @Test
+    fun legacyMergedCatalogIdShape() {
+        // No source configured: manifest declares the legacy merged
+        // catalog so the addon stays installable before setup.
+        val catalogs = BridgeLogic.searchCatalogs(
+            listOf("search" to "Usenet Indexers")
+        )
+        assertEquals(1, catalogs.length())
+        assertEquals(
+            "usenet-search",
+            catalogs.getJSONObject(0).getString("id")
+        )
+    }
+
+    @Test
+    fun effectiveHostPrefersHeaderThenSocketThenLoopback() {
+        assertEquals(
+            "192.168.1.50:8977",
+            BridgeLogic.effectiveHost("192.168.1.50:8977", "10.0.0.2", 8977)
+        )
+        assertEquals(
+            "192.168.1.50:8977",
+            BridgeLogic.effectiveHost(null, "192.168.1.50", 8977)
+        )
+        assertEquals(
+            "127.0.0.1:8977",
+            BridgeLogic.effectiveHost("", "127.0.0.1", 8977)
+        )
+        assertEquals(
+            "[fe80::1]:8977",
+            BridgeLogic.effectiveHost(null, "fe80::1", 8977)
+        )
+        assertEquals(
+            "127.0.0.1:8977",
+            BridgeLogic.effectiveHost(null, null, 8977)
+        )
+        assertEquals(
+            "127.0.0.1:8977",
+            BridgeLogic.effectiveHost("  ", "  ", 8977)
+        )
+    }
+
+    @Test
+    fun streamShapeErrorNamesTheFailure() {
+        val payload = Base64.getUrlEncoder().withoutPadding()
+            .encodeToString("j:{}".toByteArray(Charsets.UTF_8))
+        assertNull(
+            BridgeLogic.searchStreamShapeError(
+                "ptsearch:nzbfinder:rel:$payload"
+            )
+        )
+        assertEquals(
+            "bad id shape",
+            BridgeLogic.searchStreamShapeError("tt1234567")
+        )
+        assertEquals(
+            "bad id shape",
+            BridgeLogic.searchStreamShapeError("ptsearch:nzbfinder:rel")
+        )
+        assertEquals(
+            "bad payload encoding",
+            BridgeLogic.searchStreamShapeError(
+                "ptsearch:nzbfinder:rel:!!!not-base64!!!"
+            )
+        )
+    }
+
+    @Test
+    fun releaseSourceIdParsedForLogs() {
+        val payload = Base64.getUrlEncoder().withoutPadding()
+            .encodeToString("e:{}".toByteArray(Charsets.UTF_8))
+        assertEquals(
+            "easynews",
+            BridgeLogic.searchReleaseSourceId(
+                "ptsearch:easynews:rel:$payload"
+            )
+        )
+        assertNull(BridgeLogic.searchReleaseSourceId("mp-pack:1:1"))
+    }
+}
