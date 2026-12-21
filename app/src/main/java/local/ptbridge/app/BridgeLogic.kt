@@ -46,7 +46,7 @@ import java.util.concurrent.TimeUnit
  */
 object BridgeLogic {
 
-    const val VERSION = "1.4.6"
+    const val VERSION = "1.5.0"
 
     /**
      * Search release id prefix. Must NOT start with another addon's
@@ -63,7 +63,7 @@ object BridgeLogic {
         prefix == SEARCH_ID_PREFIX || prefix == LEGACY_SEARCH_ID_PREFIX
 
     // Indexers ask for a User-Agent that represents the application.
-    private const val UA_APP = "pt-bridge-app/1.4.0"
+    private const val UA_APP = "pt-bridge-app/1.5.0"
     private const val UA_BROWSER =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -78,6 +78,9 @@ object BridgeLogic {
     private const val NZB_FILE_CACHE_MS = 24L * 60L * 60L * 1000L // 24h
     private const val RATE_LIMIT_COOLDOWN_MS = 10L * 60L * 1000L // 10m
     private const val MAX_BODY_BYTES = 8 * 1024 * 1024
+    private const val CAPS_CACHE_MS = 24L * 60L * 60L * 1000L    // 24h category tree
+    private const val BROWSE_CACHE_MS = 15L * 60L * 1000L        // 15m browse page
+    private const val BROWSE_PACE_MS = 500L                      // <=2 browse req/s/indexer
 
     // "indexerId|category|normalized query" -> (timestamp, items).
     // In-memory only; nzbUrls inside contain keys and never leave the phone.
@@ -111,6 +114,19 @@ object BridgeLogic {
     private const val META_TITLE_CACHE_MS = 24L * 60L * 60L * 1000L // 24h
     // Last NuVio-facing search timing per source+addon, for debug.
     private val sourceTiming = ConcurrentHashMap<String, Pair<Long, Boolean>>()
+    // indexerId -> (timestamp, category tree from t=caps). Persisted
+    // copy lives in Prefs; this is the in-memory front.
+    private val capsCache =
+        ConcurrentHashMap<String, Pair<Long, List<BrowseCategory>>>()
+    // indexerIds with a caps refresh already in flight.
+    private val capsRefreshing =
+        java.util.Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+    // "sourceId|catId|offset" -> (timestamp, items). Browse pages;
+    // nzbUrls inside contain keys and never leave the phone.
+    private val browseCache =
+        ConcurrentHashMap<String, Pair<Long, List<NzbItem>>>()
+    // indexerId -> last browse fetch epoch ms, for request pacing.
+    private val lastBrowseFetchMs = ConcurrentHashMap<String, Long>()
 
     /** Record a source's last outcome for one addon ("search"/"bridge"). */
     private fun recordStatus(sourceId: String, text: String, addon: String = "search") {
@@ -362,6 +378,9 @@ object BridgeLogic {
      */
     fun clearSettingsCaches() {
         searchCache.clear()
+        browseCache.clear()
+        capsCache.clear()
+        lastBrowseFetchMs.clear()
         rateLimitedUntil.clear()
         itemByRef.clear()
         sourceStatus.clear()
@@ -709,22 +728,31 @@ object BridgeLogic {
         o.put(
             "description",
             "Search your Usenet indexers (and Easynews) straight from the " +
-                "search bar. One catalog per source; every release is " +
-                "its own item, with a preview screenshot when the " +
-                "source provides one. Hosted on your spare phone — " +
-                "add indexers in the PT Bridge app."
+                "search bar, or browse each indexer's categories in " +
+                "Discover/Home. One search catalog per source plus a " +
+                "browse catalog per indexer; every release is its own " +
+                "item, with a preview screenshot when the source " +
+                "provides one. Hosted on your spare phone — add " +
+                "indexers in the PT Bridge app."
         )
         val logoSource = sources.firstOrNull()?.first ?: "nzbfinder"
         o.put("logo", "http://$host/$token/search/poster/$logoSource.png")
         o.put("resources", JSONArray(listOf("catalog", "meta", "stream")))
         o.put("types", JSONArray(listOf("movie")))
         o.put("idPrefixes", JSONArray(listOf(SEARCH_ID_PREFIX)))
-        o.put(
-            "catalogs",
-            searchCatalogs(
-                sources.ifEmpty { listOf("search" to "Usenet Indexers") }
-            )
+        val catalogs = searchCatalogs(
+            sources.ifEmpty { listOf("search" to "Usenet Indexers") }
         )
+        // Browse catalogs: one per browse-enabled indexer, category
+        // tree as genre options. No search extra, so Discover/Home
+        // list them and the grid scrolls the indexer's latest
+        // releases per category.
+        for (indexer in prefs.browseIndexers()) {
+            catalogs.put(
+                browseCatalog(indexer, browseCategories(prefs, indexer))
+            )
+        }
+        o.put("catalogs", catalogs)
         val hints = JSONObject()
         hints.put("configurable", false)
         o.put("behaviorHints", hints)
@@ -800,6 +828,431 @@ object BridgeLogic {
         }
         return out
     }
+
+    // ------------------------------------------------------------------
+    // Browse catalogs: each indexer's full category tree in
+    // Discover/Home. The tree comes from the indexer's t=caps
+    // (cached 24h, persisted; standard Newznab tree as fallback),
+    // declared as genre options on a per-indexer catalog with NO
+    // search extra, so Discover/Home list it and the poster grid
+    // scrolls the category's latest releases (skip = offset).
+    // Category labels are shown exactly as the indexer names them.
+    // ------------------------------------------------------------------
+
+    /** One caps category with its subcategories (one level deep). */
+    data class BrowseCategory(
+        val id: String,
+        val name: String,
+        val subcategories: List<BrowseCategory> = emptyList()
+    )
+
+    /** One genre option: display label -> Newznab category id. */
+    data class BrowseOption(val label: String, val categoryId: String)
+
+    private val CAPS_TAG_RE = Regex(
+        "<(/?)(category|subcat)\\b([^>]*?)(/?)>",
+        RegexOption.IGNORE_CASE
+    )
+    private val CAPS_ID_RE = Regex(
+        "\\bid\\s*=\\s*\"([^\"]*)\"", RegexOption.IGNORE_CASE
+    )
+    private val CAPS_NAME_RE = Regex(
+        "\\bname\\s*=\\s*\"([^\"]*)\"", RegexOption.IGNORE_CASE
+    )
+
+    /**
+     * Parse the category tree from a t=caps response:
+     * <category id="6000" name="XXX"><subcat id="6040" name="HD"/>
+     * </category>. Attribute order varies by indexer; ids must be
+     * numeric. Empty when the response carries no usable tree.
+     */
+    internal fun parseCapsCategories(xml: String): List<BrowseCategory> {
+        val roots = mutableListOf<BrowseCategory>()
+        var currentId: String? = null
+        var currentName: String? = null
+        var currentSubs = mutableListOf<BrowseCategory>()
+        fun flush() {
+            val id = currentId
+            val name = currentName
+            if (id != null && name != null &&
+                roots.none { it.id == id }
+            ) {
+                roots.add(BrowseCategory(id, name, currentSubs.toList()))
+            }
+            currentId = null
+            currentName = null
+            currentSubs = mutableListOf()
+        }
+        for (m in CAPS_TAG_RE.findAll(xml)) {
+            val closing = m.groupValues[1] == "/"
+            val tag = m.groupValues[2].lowercase()
+            val attrs = m.groupValues[3]
+            val selfClosing = m.groupValues[4] == "/"
+            if (tag == "category") {
+                if (closing) {
+                    flush()
+                    continue
+                }
+                flush()
+                val id = CAPS_ID_RE.find(attrs)?.groupValues?.get(1)?.trim()
+                val name = CAPS_NAME_RE.find(attrs)?.groupValues?.get(1)
+                    ?.let { unescapeXml(it).trim() }
+                if (id.isNullOrEmpty() || name.isNullOrEmpty() ||
+                    !id.all { it.isDigit() }
+                ) {
+                    continue
+                }
+                currentId = id
+                currentName = name
+                if (selfClosing) flush()
+            } else if (!closing && currentId != null) {
+                val id = CAPS_ID_RE.find(attrs)?.groupValues?.get(1)?.trim()
+                val name = CAPS_NAME_RE.find(attrs)?.groupValues?.get(1)
+                    ?.let { unescapeXml(it).trim() }
+                if (!id.isNullOrEmpty() && !name.isNullOrEmpty() &&
+                    id.all { it.isDigit() } &&
+                    currentSubs.none { it.id == id }
+                ) {
+                    currentSubs.add(BrowseCategory(id, name))
+                }
+            }
+        }
+        flush()
+        return roots
+    }
+
+    /**
+     * Standard Newznab category tree, used until caps answers (or
+     * when it never does). The XXX branch matches NZBFinder's caps.
+     */
+    internal fun fallbackCategories(): List<BrowseCategory> = listOf(
+        BrowseCategory(
+            "1000", "Console",
+            listOf(
+                BrowseCategory("1030", "Wii"),
+                BrowseCategory("1040", "Xbox"),
+                BrowseCategory("1050", "Xbox 360"),
+                BrowseCategory("1080", "PS3"),
+                BrowseCategory("1090", "PS4")
+            )
+        ),
+        BrowseCategory(
+            "2000", "Movies",
+            listOf(
+                BrowseCategory("2030", "SD"),
+                BrowseCategory("2040", "HD"),
+                BrowseCategory("2045", "UHD"),
+                BrowseCategory("2060", "3D")
+            )
+        ),
+        BrowseCategory(
+            "3000", "Audio",
+            listOf(
+                BrowseCategory("3010", "MP3"),
+                BrowseCategory("3040", "Lossless")
+            )
+        ),
+        BrowseCategory(
+            "4000", "PC",
+            listOf(
+                BrowseCategory("4020", "ISO"),
+                BrowseCategory("4030", "Mac"),
+                BrowseCategory("4040", "Mobile-Other"),
+                BrowseCategory("4050", "Games")
+            )
+        ),
+        BrowseCategory(
+            "5000", "TV",
+            listOf(
+                BrowseCategory("5030", "SD"),
+                BrowseCategory("5040", "HD"),
+                BrowseCategory("5045", "UHD"),
+                BrowseCategory("5060", "Sport"),
+                BrowseCategory("5070", "Anime"),
+                BrowseCategory("5080", "Documentary")
+            )
+        ),
+        BrowseCategory(
+            "6000", "XXX",
+            listOf(
+                BrowseCategory("6010", "DVD"),
+                BrowseCategory("6030", "SD"),
+                BrowseCategory("6040", "HD"),
+                BrowseCategory("6045", "UHD"),
+                BrowseCategory("6046", "VR"),
+                BrowseCategory("6047", "OnlyFans"),
+                BrowseCategory("6048", "JAV"),
+                BrowseCategory("6050", "Pack"),
+                BrowseCategory("6060", "Imageset"),
+                BrowseCategory("6999", "Other")
+            )
+        ),
+        BrowseCategory(
+            "7000", "Books",
+            listOf(
+                BrowseCategory("7010", "Mags"),
+                BrowseCategory("7020", "Ebook"),
+                BrowseCategory("7030", "Comics"),
+                BrowseCategory("7040", "Technical")
+            )
+        ),
+        BrowseCategory("8000", "Other")
+    )
+
+    /**
+     * Flatten a category tree into genre options: "XXX",
+     * "XXX · HD", "Movies", ... The default category (6000 when
+     * present, else the first root) is moved first, because
+     * clients open Discover on the first genre option — that is
+     * what makes the XXX section the landing view. Duplicate
+     * labels get their category id appended so the label -> id
+     * mapping stays unambiguous.
+     */
+    internal fun browseOptions(
+        categories: List<BrowseCategory>
+    ): List<BrowseOption> {
+        val flat = mutableListOf<BrowseOption>()
+        for (root in categories) {
+            flat.add(BrowseOption(root.name, root.id))
+            for (sub in root.subcategories) {
+                flat.add(
+                    BrowseOption("${root.name} · ${sub.name}", sub.id)
+                )
+            }
+        }
+        val seenLabels = HashSet<String>()
+        val deduped = flat.map { option ->
+            if (seenLabels.add(option.label)) {
+                option
+            } else {
+                BrowseOption(
+                    "${option.label} (${option.categoryId})",
+                    option.categoryId
+                )
+            }
+        }
+        val defaultIndex = deduped.indexOfFirst { it.categoryId == "6000" }
+        return if (defaultIndex > 0) {
+            listOf(deduped[defaultIndex]) +
+                deduped.filterIndexed { i, _ -> i != defaultIndex }
+        } else {
+            deduped
+        }
+    }
+
+    /** The option a no-genre browse request lands on. */
+    internal fun defaultBrowseOption(
+        categories: List<BrowseCategory>
+    ): BrowseOption? = browseOptions(categories).firstOrNull()
+
+    /** Genre label -> category id; unknown/absent label = default. */
+    internal fun browseCategoryId(
+        categories: List<BrowseCategory>,
+        genre: String?
+    ): String? {
+        val options = browseOptions(categories)
+        val wanted = genre?.trim().orEmpty()
+        if (wanted.isNotEmpty()) {
+            options.firstOrNull { it.label == wanted }?.let {
+                return it.categoryId
+            }
+        }
+        return options.firstOrNull()?.categoryId
+    }
+
+    /** One browse catalog object for the search manifest. */
+    internal fun browseCatalog(
+        indexer: Indexer,
+        categories: List<BrowseCategory>
+    ): JSONObject {
+        val genreExtra = JSONObject()
+        genreExtra.put("name", "genre")
+        genreExtra.put(
+            "options",
+            JSONArray(browseOptions(categories).map { it.label })
+        )
+        val skipExtra = JSONObject()
+        skipExtra.put("name", "skip")
+        val catalog = JSONObject()
+        catalog.put("type", "movie")
+        catalog.put("id", "browse-${indexer.id}")
+        catalog.put("name", "${indexer.name} Browse")
+        catalog.put("extra", JSONArray(listOf(genreExtra, skipExtra)))
+        return catalog
+    }
+
+    /** Categories JSON for the persisted caps cache. */
+    internal fun categoriesToJson(categories: List<BrowseCategory>): String {
+        val arr = JSONArray()
+        for (root in categories) {
+            val o = JSONObject()
+            o.put("id", root.id)
+            o.put("name", root.name)
+            val subs = JSONArray()
+            for (sub in root.subcategories) {
+                val s = JSONObject()
+                s.put("id", sub.id)
+                s.put("name", sub.name)
+                subs.put(s)
+            }
+            o.put("subs", subs)
+            arr.put(o)
+        }
+        return arr.toString()
+    }
+
+    /** Inverse of [categoriesToJson]; empty on any parse problem. */
+    internal fun categoriesFromJson(json: String): List<BrowseCategory> {
+        return try {
+            val arr = JSONArray(json)
+            val out = mutableListOf<BrowseCategory>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optString("id").trim()
+                val name = o.optString("name").trim()
+                if (id.isEmpty() || name.isEmpty()) continue
+                val subs = mutableListOf<BrowseCategory>()
+                val subArr = o.optJSONArray("subs")
+                if (subArr != null) {
+                    for (j in 0 until subArr.length()) {
+                        val s = subArr.optJSONObject(j) ?: continue
+                        val subId = s.optString("id").trim()
+                        val subName = s.optString("name").trim()
+                        if (subId.isNotEmpty() && subName.isNotEmpty()) {
+                            subs.add(BrowseCategory(subId, subName))
+                        }
+                    }
+                }
+                out.add(BrowseCategory(id, name, subs))
+            }
+            out
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
+    /** Total categories + subcategories in a tree (debug/UI counts). */
+    internal fun categoryCount(categories: List<BrowseCategory>): Int =
+        categories.size + categories.sumOf { it.subcategories.size }
+
+    /**
+     * The category tree to declare/serve for an indexer right now:
+     * in-memory caps, else the persisted caps, else the standard
+     * fallback tree. Never blocks on the network; a stale or
+     * missing tree kicks off an async refresh so the next manifest
+     * carries the indexer's real categories.
+     */
+    fun browseCategories(prefs: Prefs, indexer: Indexer): List<BrowseCategory> {
+        val now = System.currentTimeMillis()
+        capsCache[indexer.id]?.let { (at, categories) ->
+            if (now - at >= CAPS_CACHE_MS) refreshCapsAsync(prefs)
+            return categories
+        }
+        prefs.capsCache(indexer.id)?.let { (at, json) ->
+            val categories = categoriesFromJson(json)
+            if (categories.isNotEmpty()) {
+                capsCache[indexer.id] = at to categories
+                if (now - at >= CAPS_CACHE_MS) refreshCapsAsync(prefs)
+                return categories
+            }
+        }
+        refreshCapsAsync(prefs)
+        return fallbackCategories()
+    }
+
+    /** Cached caps category count for debug/UI, or null if no caps yet. */
+    fun cachedCapsCategoryCount(prefs: Prefs, sourceId: String): Int? {
+        capsCache[sourceId]?.let { return categoryCount(it.second) }
+        val persisted = prefs.capsCache(sourceId) ?: return null
+        val categories = categoriesFromJson(persisted.second)
+        return if (categories.isEmpty()) null else categoryCount(categories)
+    }
+
+    /** Store a freshly fetched caps tree (memory + persisted). */
+    private fun storeCaps(prefs: Prefs, sourceId: String, categories: List<BrowseCategory>) {
+        if (categories.isEmpty()) return
+        val now = System.currentTimeMillis()
+        capsCache[sourceId] = now to categories
+        prefs.saveCapsCache(sourceId, now, categoriesToJson(categories))
+    }
+
+    /**
+     * Refresh stale/missing category trees for browse-enabled
+     * indexers in the background. Called on server start, settings
+     * save, and whenever a manifest/browse request finds no fresh
+     * tree. Never blocks the caller; caps URLs/keys never logged.
+     */
+    fun refreshCapsAsync(prefs: Prefs, force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        for (indexer in prefs.browseIndexers()) {
+            val cachedAt = capsCache[indexer.id]?.first
+                ?: prefs.capsCache(indexer.id)?.first
+            if (!force && cachedAt != null &&
+                now - cachedAt < CAPS_CACHE_MS
+            ) {
+                continue
+            }
+            if (!capsRefreshing.add(indexer.id)) continue
+            ioPool.submit(object : Callable<Unit> {
+                override fun call() {
+                    try {
+                        fetchCaps(prefs, indexer)?.let {
+                            storeCaps(prefs, indexer.id, it)
+                        }
+                    } finally {
+                        capsRefreshing.remove(indexer.id)
+                    }
+                }
+            })
+        }
+    }
+
+    /**
+     * Fetch one indexer's category tree. t=caps needs no key on
+     * most indexers; when the keyless request fails or carries no
+     * tree, retry once with the key. Null when neither works —
+     * the fallback tree keeps browsing usable meanwhile.
+     */
+    private fun fetchCaps(prefs: Prefs, indexer: Indexer): List<BrowseCategory>? {
+        val base = indexer.apiUrl.trim().trimEnd('/')
+        val keyless = httpGet(
+            "$base?t=caps", UA_APP, "application/xml, text/xml, */*",
+            connectMs = 4000, readMs = 8000
+        )
+        if (keyless.error == null && keyless.status in 200..299) {
+            val categories = parseCapsCategories(keyless.body)
+            if (categories.isNotEmpty()) return categories
+        }
+        val key = indexer.apiKey.trim()
+        if (key.isEmpty()) return null
+        val keyed = httpGet(
+            "$base?t=caps&apikey=" + enc(key),
+            UA_APP, "application/xml, text/xml, */*",
+            connectMs = 4000, readMs = 8000
+        )
+        if (keyed.error != null || keyed.status !in 200..299) return null
+        return parseCapsCategories(keyed.body).ifEmpty { null }
+    }
+
+    /** Browse page URL: latest in category, no query term. */
+    internal fun browseSearchUrl(
+        apiUrl: String,
+        categoryId: String,
+        offset: Int,
+        limit: Int,
+        apiKey: String
+    ): String = apiUrl.trim().trimEnd('/') +
+        "?t=search&cat=" + enc(categoryId) +
+        "&extended=1&limit=" + limit +
+        "&offset=" + offset.coerceAtLeast(0) +
+        "&apikey=" + enc(apiKey.trim())
+
+    /** Browse page cache key (source, category, offset). */
+    internal fun browseCacheKey(
+        sourceId: String,
+        categoryId: String,
+        offset: Int
+    ): String = "$sourceId|$categoryId|${offset.coerceAtLeast(0)}"
 
     // ------------------------------------------------------------------
     // PT Bridge addon: source item -> NZB streams (all indexers)
@@ -1905,6 +2358,189 @@ object BridgeLogic {
         return out
     }
 
+    /**
+     * One indexer release as a catalog/meta item — shared by the
+     * search catalogs and the browse catalogs, so both produce the
+     * same nzbsearch: id, display-name cleaning, landscape tile and
+     * tap-to-stream shape. Self-contained payload (display info +
+     * guid or enclosure URL) so meta/stream survive a restart. The
+     * image travels as a proxy id only — the upstream URL, which
+     * may embed a key, never reaches the client.
+     */
+    private fun indexerReleaseMeta(
+        indexer: Indexer,
+        item: NzbItem,
+        host: String,
+        token: String
+    ): JSONObject {
+        val imageId = if (item.imageUrl.isNotEmpty()) {
+            ImageProxy.register(
+                item.imageUrl, indexer.id, indexer.name,
+                ImageProxy.AuthKind.INDEXER
+            )
+        } else {
+            ""
+        }
+        val payload = JSONObject()
+        if (item.guid.isNotEmpty()) {
+            payload.put("g", item.guid)
+        } else {
+            payload.put("u", item.nzbUrl)
+        }
+        payload.put("t", item.title)
+        payload.put("s", item.size)
+        payload.put("d", item.pubDate)
+        payload.put("c", item.category)
+        payload.put("img", imageId)
+        val id = "$SEARCH_ID_PREFIX:${indexer.id}:rel:" +
+            b64url("j:" + payload.toString())
+        val overviewParts = mutableListOf<String>()
+        if (item.size > 0) overviewParts.add(fmtSize(item.size))
+        if (item.category.isNotEmpty()) {
+            overviewParts.add(item.category)
+        }
+        if (item.pubDate.isNotEmpty()) {
+            overviewParts.add(item.pubDate)
+        }
+        return releaseMeta(
+            id = id,
+            sourceId = indexer.id,
+            sourceName = indexer.name,
+            title = item.title,
+            overviewParts = overviewParts,
+            imageId = imageId,
+            host = host,
+            token = token,
+            releasedIso = pubDateToIso(item.pubDate)
+        )
+    }
+
+    /**
+     * One browse catalog page ("browse-{sourceId}"): the latest
+     * releases in the genre-selected category, skip mapping to the
+     * Newznab offset so the Discover/Home grid scrolls endlessly.
+     * Pages cache 15 minutes; a 429 starts the shared indexer
+     * cooldown; uncached fetches are paced per indexer. Unknown or
+     * browse-disabled sources answer empty.
+     */
+    fun handleBrowseCatalog(
+        prefs: Prefs,
+        catalogId: String,
+        genre: String?,
+        skip: Int,
+        host: String,
+        token: String
+    ): JSONObject {
+        val sourceId = catalogId.removePrefix("browse-")
+        val offset = skip.coerceAtLeast(0)
+        val indexer = prefs.browseIndexers()
+            .firstOrNull { it.id == sourceId }
+        if (indexer == null) {
+            LogBuffer.add(
+                "browse catalog $sourceId cat=none skip=$offset -> 0 releases"
+            )
+            return JSONObject().put("metas", JSONArray())
+        }
+        val categories = browseCategories(prefs, indexer)
+        val categoryId = browseCategoryId(categories, genre)
+            ?: fallbackCategories().first().id
+        val items = browseItems(indexer, categoryId, offset)
+        val metas = JSONArray()
+        for (item in items) {
+            metas.put(indexerReleaseMeta(indexer, item, host, token))
+        }
+        LogBuffer.add(
+            "browse catalog ${indexer.id} cat=$categoryId " +
+                "skip=$offset -> ${metas.length()} releases"
+        )
+        return JSONObject().put("metas", metas)
+    }
+
+    /** One browse page of items, cached/paced/cooldown-aware. */
+    private fun browseItems(
+        indexer: Indexer,
+        categoryId: String,
+        offset: Int
+    ): List<NzbItem> {
+        val cacheKey = browseCacheKey(indexer.id, categoryId, offset)
+        browseCache[cacheKey]?.let { (at, items) ->
+            if (System.currentTimeMillis() - at < BROWSE_CACHE_MS) {
+                return items
+            }
+        }
+        val cooldownUntil = rateLimitedUntil[indexer.id] ?: 0L
+        if (System.currentTimeMillis() < cooldownUntil) {
+            recordStatus(
+                indexer.id,
+                outcomeStatus(indexer.id, 0, null, null, rateLimited = true),
+                addon = "browse"
+            )
+            return emptyList()
+        }
+        paceBrowseFetch(indexer.id)
+        val url = browseSearchUrl(
+            indexer.apiUrl, categoryId, offset, SEARCH_LIMIT, indexer.apiKey
+        )
+        val res = httpGet(
+            url, UA_APP, "application/xml, text/xml, */*",
+            connectMs = 3000, readMs = 8000
+        )
+        if (res.error != null) {
+            recordStatus(
+                indexer.id, "error: fetch failed: ${res.error}",
+                addon = "browse"
+            )
+            return emptyList()
+        }
+        if (res.status == 429) {
+            rateLimitedUntil[indexer.id] =
+                System.currentTimeMillis() + RATE_LIMIT_COOLDOWN_MS
+            recordStatus(
+                indexer.id,
+                outcomeStatus(indexer.id, 0, null, null, rateLimited = true),
+                addon = "browse"
+            )
+            return emptyList()
+        }
+        if (res.status !in 200..299) {
+            recordStatus(
+                indexer.id, "error: HTTP ${res.status}", addon = "browse"
+            )
+            return emptyList()
+        }
+        val error = parseNewznabError(res.body)
+        val items = parseNewznabXml(res.body)
+        if (error == null) {
+            if (browseCache.size > 500) browseCache.clear()
+            browseCache[cacheKey] = System.currentTimeMillis() to items
+        }
+        rememberItems(indexer, items)
+        recordStatus(
+            indexer.id,
+            outcomeStatus(
+                indexer.id, items.size, null, error, false,
+                category = categoryId
+            ),
+            addon = "browse"
+        )
+        return items
+    }
+
+    /** Keep uncached browse fetches at most ~2/s per indexer. */
+    private fun paceBrowseFetch(sourceId: String) {
+        val now = System.currentTimeMillis()
+        val last = lastBrowseFetchMs[sourceId] ?: 0L
+        val waitMs = BROWSE_PACE_MS - (now - last)
+        if (waitMs > 0) {
+            try {
+                Thread.sleep(waitMs)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
+        lastBrowseFetchMs[sourceId] = System.currentTimeMillis()
+    }
+
     fun handleSearchCatalog(
         prefs: Prefs,
         catalogId: String,
@@ -2049,39 +2685,6 @@ object BridgeLogic {
             }
             val queryTerms = filtered?.queryTerms ?: emptyList()
             kept.forEachIndexed { order, item ->
-                val imageId = if (item.imageUrl.isNotEmpty()) {
-                    ImageProxy.register(
-                        item.imageUrl, indexer.id, indexer.name,
-                        ImageProxy.AuthKind.INDEXER
-                    )
-                } else {
-                    ""
-                }
-                // Self-contained payload (display info + guid or
-                // enclosure URL) so meta/stream survive a restart.
-                // The image travels as a proxy id only — the upstream
-                // URL, which may embed a key, never reaches the client.
-                val payload = JSONObject()
-                if (item.guid.isNotEmpty()) {
-                    payload.put("g", item.guid)
-                } else {
-                    payload.put("u", item.nzbUrl)
-                }
-                payload.put("t", item.title)
-                payload.put("s", item.size)
-                payload.put("d", item.pubDate)
-                payload.put("c", item.category)
-                payload.put("img", imageId)
-                val id = "$SEARCH_ID_PREFIX:${indexer.id}:rel:" +
-                    b64url("j:" + payload.toString())
-                val overviewParts = mutableListOf<String>()
-                if (item.size > 0) overviewParts.add(fmtSize(item.size))
-                if (item.category.isNotEmpty()) {
-                    overviewParts.add(item.category)
-                }
-                if (item.pubDate.isNotEmpty()) {
-                    overviewParts.add(item.pubDate)
-                }
                 candidates.add(
                     SearchCandidate(
                         sourceId = indexer.id,
@@ -2093,17 +2696,7 @@ object BridgeLogic {
                         dedupeKey = dedupeKey(
                             indexer.id, item.title, item.size, order
                         ),
-                        meta = releaseMeta(
-                            id = id,
-                            sourceId = indexer.id,
-                            sourceName = indexer.name,
-                            title = item.title,
-                            overviewParts = overviewParts,
-                            imageId = imageId,
-                            host = host,
-                            token = token,
-                            releasedIso = pubDateToIso(item.pubDate)
-                        )
+                        meta = indexerReleaseMeta(indexer, item, host, token)
                     )
                 )
             }
@@ -2673,6 +3266,7 @@ object BridgeLogic {
             info.put("searchCategory", indexer.searchCategory.trim())
             info.put("bridgeEnabled", indexer.bridgeEnabled)
             info.put("bridgeCategory", indexer.bridgeCategory.trim())
+            info.put("browseEnabled", indexer.browseEnabled)
             // The search below tests the Search-addon configuration.
             info.put("category", indexer.searchCategory.trim())
             val apiBase = indexer.apiUrl.trim().trimEnd('/')
@@ -2683,6 +3277,14 @@ object BridgeLogic {
             info.put(
                 "capsStatus",
                 if (caps.error != null) "fetch failed: ${caps.error}" else caps.status
+            )
+            // The debug caps fetch doubles as a browse-tree refresh.
+            if (caps.error == null && caps.status in 200..299) {
+                storeCaps(prefs, indexer.id, parseCapsCategories(caps.body))
+            }
+            info.put(
+                "capsCategoryCount",
+                cachedCapsCategoryCount(prefs, indexer.id) ?: JSONObject.NULL
             )
             if (indexer.apiKey.trim().isNotEmpty()) {
                 val searchStartedNs = System.nanoTime()

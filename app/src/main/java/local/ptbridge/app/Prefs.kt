@@ -22,7 +22,11 @@ data class Indexer(
     var searchEnabled: Boolean = enabled,
     var searchCategory: String = "",
     var bridgeEnabled: Boolean = enabled,
-    var bridgeCategory: String = "6000"
+    var bridgeCategory: String = "6000",
+    // Browse catalog (category tree in Discover/Home). Default ON
+    // for every indexer; the catalog is only declared once the
+    // indexer has a key, and the user can switch it off per indexer.
+    var browseEnabled: Boolean = true
 ) {
     /** Built-in presets are always shown; they can be disabled, not deleted. */
     val isPreset: Boolean get() = id in PRESET_IDS
@@ -41,6 +45,7 @@ data class Indexer(
         o.put("searchCategory", searchCategory)
         o.put("bridgeEnabled", bridgeEnabled)
         o.put("bridgeCategory", bridgeCategory)
+        o.put("browseEnabled", browseEnabled)
         return o
     }
 
@@ -72,7 +77,9 @@ data class Indexer(
                 } else legacyEnabled,
                 bridgeCategory = if (o.has("bridgeCategory")) {
                     o.optString("bridgeCategory", "6000")
-                } else "6000"
+                } else "6000",
+                // Absent in pre-1.5.0 settings: browse defaults on.
+                browseEnabled = o.optBoolean("browseEnabled", true)
             )
         }
 
@@ -366,6 +373,11 @@ class Prefs(context: Context) {
         it.bridgeEnabled && usable(it)
     }
 
+    /** Indexers whose browse catalog is declared in the manifest. */
+    fun browseIndexers(): List<Indexer> = indexers().filter {
+        it.browseEnabled && usable(it)
+    }
+
     /** Indexers enabled for either addon and actually usable. */
     fun enabledIndexers(): List<Indexer> = indexers().filter {
         (it.searchEnabled || it.bridgeEnabled) && usable(it)
@@ -482,6 +494,39 @@ class Prefs(context: Context) {
         KEY_LAST_SEARCH_PREFIX +
             sourceId.replace(Regex("[^A-Za-z0-9_-]"), "_")
 
+    /**
+     * Cached indexer category tree (from t=caps) for the browse
+     * catalog: fetch timestamp + categories JSON. Category ids and
+     * names only — no credentials. Persisted so the manifest can
+     * declare the real tree immediately after an app restart.
+     */
+    fun saveCapsCache(sourceId: String, fetchedAtMs: Long, categoriesJson: String) {
+        if (categoriesJson.length > MAX_CAPS_CHARS) return
+        val o = JSONObject()
+        o.put("at", fetchedAtMs)
+        o.put("categories", categoriesJson)
+        sp.edit().putString(capsKey(sourceId), o.toString()).apply()
+    }
+
+    /** (fetch timestamp, categories JSON), or null if never fetched. */
+    fun capsCache(sourceId: String): Pair<Long, String>? {
+        val raw = sp.getString(capsKey(sourceId), null) ?: return null
+        return try {
+            val o = JSONObject(raw)
+            val categories = o.optString("categories")
+            if (categories.isEmpty()) {
+                null
+            } else {
+                o.optLong("at", 0L) to categories
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun capsKey(sourceId: String): String =
+        KEY_CAPS_PREFIX + sourceId.replace(Regex("[^A-Za-z0-9_-]"), "_")
+
     private fun generateToken(): String {
         val bytes = ByteArray(12)
         SecureRandom().nextBytes(bytes)
@@ -510,6 +555,8 @@ class Prefs(context: Context) {
         private const val KEY_INDEXERS = "indexers_json"
         private const val KEY_LAST_SEARCH_PREFIX = "last_search_"
         private const val MAX_LAST_SEARCH_CHARS = 600_000
+        private const val KEY_CAPS_PREFIX = "caps_"
+        private const val MAX_CAPS_CHARS = 200_000
     }
 }
 

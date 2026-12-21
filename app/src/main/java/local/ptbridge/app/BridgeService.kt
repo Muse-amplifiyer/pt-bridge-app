@@ -61,6 +61,10 @@ class BridgeService : Service() {
                 // background so the Bridge manifest is complete
                 // before the client next fetches it.
                 BridgeLogic.refreshDeclaredAsync(prefs)
+                // Same for browse category trees (t=caps, cached
+                // 24h), so the search manifest declares each
+                // indexer's real categories.
+                BridgeLogic.refreshCapsAsync(prefs)
                 updateNotification()
             } else {
                 running = false

@@ -17,6 +17,7 @@ import java.util.concurrent.Executors
  *   /{token}/stream/{type}/{id}.json              type: movie or Porn
  *   /{token}/search/manifest.json                 Usenet Search (standalone)
  *   /{token}/search/catalog/movie/usenet-{source}/search={q}.json
+ *   /{token}/search/catalog/movie/browse-{source}/genre={label}.json
  *   /{token}/search/catalog/movie/usenet-search/search={q}.json (legacy merged)
  *   /{token}/search/meta/movie/{id}.json
  *   /{token}/search/stream/movie/{id}.json
@@ -277,21 +278,38 @@ class HttpServer(
             isSearchCatalog(rest) -> {
                 val catalogId = searchCatalogId(rest)
                 val extras = catalogExtras(rest)
-                val query = extras["search"] ?: ""
                 val skip = extras["skip"]?.toIntOrNull() ?: 0
-                val body = BridgeLogic.handleSearchCatalog(
-                    prefs, catalogId, query, skip, host, token
-                )
-                val count = body.optJSONArray("metas")?.length() ?: 0
-                LogBuffer.add(
-                    if (query.isBlank()) {
-                        "search catalog $catalogId cached -> $count releases"
-                    } else {
-                        "search catalog $catalogId q=$query -> $count releases"
-                    }
-                )
-                resetImageLogCounters()
-                respond(socket, 200, "application/json", body.toString(), headOnly)
+                if (catalogId.startsWith("browse-")) {
+                    // Browse catalog: genre selects the category,
+                    // skip is the page offset. The handler logs
+                    // "browse catalog {source} cat={id} skip={n}".
+                    val body = BridgeLogic.handleBrowseCatalog(
+                        prefs, catalogId, extras["genre"], skip, host, token
+                    )
+                    resetImageLogCounters()
+                    respond(
+                        socket, 200, "application/json",
+                        body.toString(), headOnly
+                    )
+                } else {
+                    val query = extras["search"] ?: ""
+                    val body = BridgeLogic.handleSearchCatalog(
+                        prefs, catalogId, query, skip, host, token
+                    )
+                    val count = body.optJSONArray("metas")?.length() ?: 0
+                    LogBuffer.add(
+                        if (query.isBlank()) {
+                            "search catalog $catalogId cached -> $count releases"
+                        } else {
+                            "search catalog $catalogId q=$query -> $count releases"
+                        }
+                    )
+                    resetImageLogCounters()
+                    respond(
+                        socket, 200, "application/json",
+                        body.toString(), headOnly
+                    )
+                }
             }
 
             // Movie is the current layout; series is accepted as an
@@ -385,26 +403,33 @@ class HttpServer(
 
     /**
      * Catalog shapes (movie is current; series kept as an alias for
-     * clients still holding the old manifest). One catalog per
-     * source ("usenet-{sourceId}"); "usenet-search" is the legacy
+     * clients still holding the old manifest). One search catalog
+     * per source ("usenet-{sourceId}"), one browse catalog per
+     * indexer ("browse-{sourceId}"); "usenet-search" is the legacy
      * merged catalog, still answered for stale-manifest clients:
      *   search/catalog/movie/usenet-nzbfinder/search={q}.json
      *   search/catalog/movie/usenet-nzbfinder/skip=50.json
      *   search/catalog/movie/usenet-nzbfinder.json
-     * No-query shapes serve the source's last search results from
-     * cache (Discover/Home grid); they never trigger fetches.
+     *   search/catalog/movie/browse-nzbfinder/genre={label}&skip=100.json
+     *   search/catalog/movie/browse-nzbfinder.json
+     * No-query search shapes serve the source's last search results
+     * from cache (Discover/Home grid); they never trigger fetches.
+     * Browse shapes fetch the category's latest releases (cached
+     * 15m per page).
      */
     private fun isSearchCatalog(rest: List<String>): Boolean {
+        fun isCatalogId(id: String): Boolean =
+            id.startsWith("usenet-") || id.startsWith("browse-")
         if (rest.size == 5) {
             return rest[0] == "search" && rest[1] == "catalog" &&
                 (rest[2] == "movie" || rest[2] == "series") &&
-                rest[3].startsWith("usenet-") &&
+                isCatalogId(rest[3]) &&
                 rest[4].endsWith(".json")
         }
         if (rest.size == 4) {
             return rest[0] == "search" && rest[1] == "catalog" &&
                 (rest[2] == "movie" || rest[2] == "series") &&
-                rest[3].removeSuffix(".json").startsWith("usenet-") &&
+                isCatalogId(rest[3].removeSuffix(".json")) &&
                 rest[3].endsWith(".json")
         }
         return false

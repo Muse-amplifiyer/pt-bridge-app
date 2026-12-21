@@ -55,6 +55,7 @@ class MainActivity : Activity() {
     private val indexerBridgeCategoryFields = HashMap<String, EditText>()
     private val indexerSearchStatusTexts = HashMap<String, TextView>()
     private val indexerBridgeStatusTexts = HashMap<String, TextView>()
+    private val indexerBrowseStatusTexts = HashMap<String, TextView>()
     private lateinit var mainScroll: ScrollView
     private lateinit var sourceField: EditText
     private lateinit var secondSourceField: EditText
@@ -272,7 +273,11 @@ class MainActivity : Activity() {
                 "on mobile: search first, then clear the query and " +
                 "open the catalog in Discover (catalog dropdown), or " +
                 "use its Home row's View All — the grid shows that " +
-                "source's last search results. The catalogs also " +
+                "source's last search results. To browse an indexer's " +
+                "categories instead, open its Browse catalog in " +
+                "Discover (or its Home row) and pick a category from " +
+                "the genre dropdown — the grid scrolls that " +
+                "category's latest releases. The catalogs also " +
                 "appear as Home rows; hide or reorder them in the " +
                 "client's settings if unwanted. After updating the " +
                 "app, restart the client or remove and re-add the " +
@@ -283,13 +288,19 @@ class MainActivity : Activity() {
         label("Indexers", 18)
         note(
             "Each indexer is configured per addon: Search addon " +
-                "(default category blank = all categories) and PT Bridge " +
-                "(default category 6000). Paste the API key, set " +
-                "each addon's switch/category, Save settings. Status " +
-                "lines show each addon's last outcome separately. " +
-                "Category 6000 is not available on Althub, so its " +
-                "PT Bridge searches return zero — leave Althub's " +
-                "PT Bridge switch off."
+                "(default category blank = all categories), PT Bridge " +
+                "(default category 6000), and a Browse catalog switch " +
+                "(on by default once a key is set — the indexer's " +
+                "category tree appears in Discover/Home under " +
+                "\"<indexer> Browse\", categories picked from the " +
+                "genre dropdown). Paste the API key, set each " +
+                "switch/category, Save settings. Changing the Browse " +
+                "switch changes the manifest — restart the client or " +
+                "remove and re-add the Usenet Search addon once. " +
+                "Status lines show each addon's last outcome " +
+                "separately. Category 6000 is not available on " +
+                "Althub, so its PT Bridge searches return zero — " +
+                "leave Althub's PT Bridge switch off."
         )
         indexerListLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -551,6 +562,7 @@ class MainActivity : Activity() {
         indexerBridgeCategoryFields.clear()
         indexerSearchStatusTexts.clear()
         indexerBridgeStatusTexts.clear()
+        indexerBrowseStatusTexts.clear()
         for (indexer in prefs.indexers()) {
             val block = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -696,6 +708,61 @@ class MainActivity : Activity() {
                 statusTexts = indexerBridgeStatusTexts
             )
 
+            // Line 5: browse catalog toggle (category tree in
+            // Discover/Home; no category field — the genre
+            // dropdown in the client picks the category).
+            val browseRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val browseLabel = TextView(this).apply {
+                text = "Browse catalog"
+                textSize = 13f
+            }
+            browseRow.addView(
+                browseLabel,
+                LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                )
+            )
+            val browseToggle = Switch(this)
+            browseToggle.isChecked = indexer.browseEnabled
+            browseToggle.setOnCheckedChangeListener { _, isChecked ->
+                saveInlineIndexerFields()
+                val list = prefs.indexers().toMutableList()
+                list.firstOrNull { it.id == indexer.id }?.let {
+                    it.browseEnabled = isChecked
+                }
+                prefs.saveIndexers(list)
+                if (isChecked) {
+                    BridgeLogic.refreshCapsAsync(prefs)
+                    if (indexer.apiKey.trim().isEmpty() &&
+                        indexerKeyFields[indexer.id]?.text?.toString()?.trim()
+                            .isNullOrEmpty()
+                    ) {
+                        toast(
+                            "${indexer.name} has no API key yet — " +
+                                "paste it in its row"
+                        )
+                    } else {
+                        toast(
+                            "Browse catalog on — restart the client or " +
+                                "remove and re-add the Usenet Search " +
+                                "addon once so it refreshes the manifest"
+                        )
+                    }
+                }
+                updateSourceStatusTexts()
+            }
+            browseRow.addView(browseToggle)
+            block.addView(browseRow)
+            val browseStatusText = TextView(this).apply {
+                textSize = 12f
+                alpha = 0.8f
+            }
+            indexerBrowseStatusTexts[indexer.id] = browseStatusText
+            block.addView(browseStatusText)
+
             if (indexer.id == "althub") {
                 val althubNote = TextView(this).apply {
                     text = "Category 6000 is not available on this " +
@@ -786,6 +853,31 @@ class MainActivity : Activity() {
         }
         update(indexerSearchStatusTexts, "search") { it.searchEnabled }
         update(indexerBridgeStatusTexts, "bridge") { it.bridgeEnabled }
+        // Browse status: toggle state + loaded category count.
+        for ((id, textView) in indexerBrowseStatusTexts) {
+            val indexer = byId[id]
+            val typedKey = indexerKeyFields[id]?.text?.toString()?.trim()
+            setTextIfChanged(
+                textView,
+                when {
+                    indexer == null -> ""
+                    typedKey.isNullOrEmpty() &&
+                        indexer.apiKey.trim().isEmpty() ->
+                        "Status: not configured — no key"
+                    !indexer.browseEnabled -> "Status: switched off"
+                    else -> {
+                        val count = BridgeLogic
+                            .cachedCapsCategoryCount(prefs, id)
+                        if (count != null) {
+                            "Status: $count categories loaded — " +
+                                "pick one in Discover/Home"
+                        } else {
+                            "Status: categories load on Save/start"
+                        }
+                    }
+                }
+            )
+        }
         if (::easynewsStatusText.isInitialized) {
             setTextIfChanged(
                 easynewsStatusText,
@@ -886,6 +978,12 @@ class MainActivity : Activity() {
             setPadding(0, dp(8), 0, 0)
         }
         layout.addView(bridgeSwitch)
+        val browseSwitch = Switch(this).apply {
+            text = "Browse catalog (categories in Discover/Home)"
+            isChecked = existing?.browseEnabled ?: true
+            setPadding(0, dp(8), 0, 0)
+        }
+        layout.addView(browseSwitch)
 
         val scroll = ScrollView(this)
         scroll.addView(layout)
@@ -910,6 +1008,7 @@ class MainActivity : Activity() {
                         this.searchEnabled = searchSwitch.isChecked
                         this.bridgeCategory = bridgeCategoryField.text.toString().trim()
                         this.bridgeEnabled = bridgeSwitch.isChecked
+                        this.browseEnabled = browseSwitch.isChecked
                     }
                 } else {
                     list.add(
@@ -921,11 +1020,14 @@ class MainActivity : Activity() {
                             searchEnabled = searchSwitch.isChecked,
                             searchCategory = searchCategoryField.text.toString().trim(),
                             bridgeEnabled = bridgeSwitch.isChecked,
-                            bridgeCategory = bridgeCategoryField.text.toString().trim()
+                            bridgeCategory = bridgeCategoryField.text.toString().trim(),
+                            browseEnabled = browseSwitch.isChecked
                         )
                     )
                 }
                 prefs.saveIndexers(list)
+                // URL/key may have changed: reload the category tree.
+                BridgeLogic.refreshCapsAsync(prefs, force = true)
                 if (existing?.id == "nzbfinder") {
                     prefs.nzbFinderKey = apiKeyField.text.toString().trim()
                 }
@@ -1258,6 +1360,9 @@ class MainActivity : Activity() {
     private fun saveSettings() {
         // Inline indexer key/category fields are the editors now.
         saveInlineIndexerFields()
+        // Load browse category trees now, so the next search
+        // manifest declares each indexer's real categories.
+        BridgeLogic.refreshCapsAsync(prefs)
 
         prefs.sourceBase = normalizeSourceBase(sourceField.text.toString())
         prefs.saveSecondSourceBases(
@@ -1574,6 +1679,9 @@ class MainActivity : Activity() {
         refreshIndexerRows()
         refreshProviderRows()
         refreshStatus()
+        // Imported indexers may point elsewhere: reload category
+        // trees rather than trusting the previous setup's cache.
+        BridgeLogic.refreshCapsAsync(prefs, force = true)
         BridgeLogic.refreshDeclaredAsync(prefs) { count ->
             handler.post {
                 if (count > 0) {

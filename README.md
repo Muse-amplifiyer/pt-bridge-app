@@ -14,7 +14,11 @@ Newznab indexer you add) plus, optionally, Easynews itself:
    indexer, plus Easynews if enabled) answers as its own catalog row;
    every release is its own item, with a preview screenshot when the
    source provides one. Open a row to browse that source as a grid;
-   tap a release and it plays.
+   tap a release and it plays. Each indexer also gets a **Browse
+   catalog** (`<indexer> Browse`) in Discover/Home: pick a category
+   from the genre dropdown — the indexer's own category tree, exactly
+   as named there — and scroll that category's latest releases as a
+   grid, tap to play.
 
 Why a phone: NZBFinder blocks cloud/datacenter IPs, so a hosted addon
 (Cloudflare Worker, VPS) can't reach it. Running on a spare phone at home,
@@ -32,13 +36,19 @@ but category `6000` is not available on Althub; see below.)
    - **Indexers** — NZBFinder, Usenet-Crawler and Althub are all listed
      on the main screen. Paste each one's API key in its row, then set
      it up **per addon**: the **Search addon** sub-row (switch +
-     category; default category blank = all categories) and the
-     **PT Bridge** sub-row (switch + category; default `6000`).
-     Then **Save settings**. Each sub-row has its own status line
-     showing that addon's last outcome, so a zero in one addon never
-     masks the other. Updating from an older version keeps your keys
-     and URLs; both switches start from your old single switch, Search
-     category starts blank, PT Bridge category starts at `6000`.
+     category; default category blank = all categories), the
+     **PT Bridge** sub-row (switch + category; default `6000`), and
+     the **Browse catalog** switch (on by default once a key is set;
+     the indexer's category tree is loaded from its `t=caps` and
+     cached for a day, with the standard category tree as fallback
+     until caps answers). Then **Save settings**. Each sub-row has
+     its own status line showing that addon's last outcome, so a zero
+     in one addon never masks the other. Changing the Browse switch
+     changes the Usenet Search manifest — restart the client or
+     remove and re-add that addon once. Updating from an older
+     version keeps your keys and URLs; both switches start from your
+     old single switch, Search category starts blank, PT Bridge
+     category starts at `6000`, Browse starts on.
      **Category `6000` is not available on Althub** (its categories
      are Console/Movies/Audio/PC/TV/Books), so its PT Bridge searches
      return zero — leave Althub's PT Bridge switch off; Search with
@@ -106,11 +116,18 @@ but category `6000` is not available on Althub; see below.)
      that source's last search results, served from cache without
      re-searching. The catalogs also appear as Home rows; hide or
      reorder them in the client's settings if unwanted. The catalog
-     list follows your Search switches, so **after updating the
-     app — or changing which sources are enabled for Search —
-     restart the client or remove and re-add the Usenet Search
-     addon once** so the client refreshes its manifest (catalogs
-     and item IDs).
+     list follows your Search/Browse switches, so **after updating
+     the app — or changing which sources are enabled — restart the
+     client or remove and re-add the Usenet Search addon once** so
+     the client refreshes its manifest (catalogs and item IDs).
+   - **Browse**: open an indexer's **Browse catalog** in Discover
+     (catalog dropdown) or from its Home row, pick a category or
+     subcategory from the **genre dropdown** (the indexer's own
+     category names; the `6000` section is the default where the
+     indexer has one), and scroll the grid — it pages through that
+     category's latest releases, newest first, tap to play. Pages
+     cache for 15 minutes; browsing respects the same rate-limit
+     cooldown as search.
    - **Bridge**: open an item from either source addon → Usenet
      streams from every enabled indexer appear, named by indexer,
      alongside that addon's own streams.
@@ -348,12 +365,20 @@ scheme  login       hostname     port connections
   NZB streams, named per indexer, carrying all enabled NNTP providers
   as fallbacks.
 - Usenet Search addon: the manifest declares one search catalog per
-  Search-enabled source (each indexer, plus Easynews if enabled),
-  built from your current settings; a catalog query searches only
+  Search-enabled source (each indexer, plus Easynews if enabled)
+  and one browse catalog per Browse-enabled indexer, built from
+  your current settings; a search catalog query searches only
   that source (its Search category, default all categories) with
   your typed title and returns its relevant releases as movie items
   in relevance order, capped at 50. (The old merged catalog id is
-  still answered for clients holding a stale manifest.) Each
+  still answered for clients holding a stale manifest.) A browse
+  catalog declares the indexer's category tree (from `t=caps`,
+  cached 24h and persisted; standard tree until caps answers) as
+  genre options with no search extra, so Discover/Home list it;
+  a browse request fetches that category's latest releases
+  (`t=search` with `cat`/`offset`, no query term, 100 per page,
+  pages cached 15 minutes, requests paced, shared rate-limit
+  cooldown) as the same release items search returns. Each
   item's poster is the source's preview screenshot
   when it provides one, fetched through the app's image proxy
   (`/{token}/img/{id}`) so upstream URLs — which can embed keys or
