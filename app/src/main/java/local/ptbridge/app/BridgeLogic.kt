@@ -81,6 +81,9 @@ object BridgeLogic {
     private const val CAPS_CACHE_MS = 24L * 60L * 60L * 1000L    // 24h category tree
     private const val BROWSE_CACHE_MS = 15L * 60L * 1000L        // 15m browse page
     private const val BROWSE_PACE_MS = 500L                      // <=2 browse req/s/indexer
+    private const val RESOLUTION_CACHE_MS = 15L * 60L * 1000L    // 15m title resolution
+    private const val RESOLUTION_DEADLINE_MS = 7000L             // cross-indexer search budget
+    private const val MAX_SEARCH_STREAMS = 6                     // own + resolved cap
 
     // "indexerId|category|normalized query" -> (timestamp, items).
     // In-memory only; nzbUrls inside contain keys and never leave the phone.
@@ -127,6 +130,11 @@ object BridgeLogic {
         ConcurrentHashMap<String, Pair<Long, List<NzbItem>>>()
     // indexerId -> last browse fetch epoch ms, for request pacing.
     private val lastBrowseFetchMs = ConcurrentHashMap<String, Long>()
+    // "normalized title|size" -> (timestamp, resolved (indexer, item)
+    // pairs from grab-enabled indexers). NZB urls inside contain
+    // keys and never leave the phone.
+    private val resolutionCache =
+        ConcurrentHashMap<String, Pair<Long, List<Pair<Indexer, NzbItem>>>>()
 
     /** Record a source's last outcome for one addon ("search"/"bridge"). */
     private fun recordStatus(sourceId: String, text: String, addon: String = "search") {
@@ -379,6 +387,7 @@ object BridgeLogic {
     fun clearSettingsCaches() {
         searchCache.clear()
         browseCache.clear()
+        resolutionCache.clear()
         capsCache.clear()
         lastBrowseFetchMs.clear()
         rateLimitedUntil.clear()
@@ -2953,7 +2962,10 @@ object BridgeLogic {
     /** Search stream answer plus, when empty, why (for the log). */
     data class SearchStreamResult(
         val body: JSONObject,
-        val reason: String? = null
+        val reason: String? = null,
+        // How many streams came from OTHER grab-enabled indexers
+        // (cross-indexer resolution), for the request log.
+        val resolvedVia: Int = 0
     )
 
     /**
@@ -3029,13 +3041,12 @@ object BridgeLogic {
 
         val indexer = prefs.indexers().firstOrNull { it.id == parts[1] }
             ?: return empty("unknown source")
-        if (indexer.apiKey.trim().isEmpty()) {
-            return empty("indexer key missing")
-        }
 
         val nzbUrl: String
         val refKey: String
         val fallbackTitle: String
+        var releaseTitle = ""
+        var releaseSize = 0L
         when {
             // Current payload: JSON with guid or enclosure URL plus
             // display fields (title survives an app restart).
@@ -3047,8 +3058,9 @@ object BridgeLogic {
                 }
                 val guid = data.optString("g").trim()
                 val url = data.optString("u").trim()
-                fallbackTitle = data.optString("t")
-                    .ifEmpty { "Usenet release" }
+                releaseTitle = data.optString("t").trim()
+                releaseSize = data.optLong("s", 0L)
+                fallbackTitle = releaseTitle.ifEmpty { "Usenet release" }
                 when {
                     guid.isNotEmpty() -> {
                         nzbUrl = indexer.apiUrl.trim().trimEnd('/') +
@@ -3064,6 +3076,8 @@ object BridgeLogic {
                 }
             }
             // Legacy payloads from the series/episode layout.
+            // No title travels with them, so cross-indexer
+            // resolution cannot run for these.
             payload.startsWith("g:") -> {
                 val guid = payload.substring(2)
                 if (guid.isEmpty()) return empty("no guid in payload")
@@ -3083,24 +3097,206 @@ object BridgeLogic {
             else -> return empty("payload mismatch")
         }
 
-        val item = itemByRef[refKey]
-        val resolution = resolveNzbFile(nzbUrl)
-        // He tapped this exact release: return it even when packed,
-        // but label it. A transient NZB fetch failure stays unlabelled.
-        // Same stream shape as the Bridge addon (name/title/nzbUrl/
-        // fileIdx when resolved/servers; never fileMustInclude).
-        val stream = streamJson(
-            name = indexer.name,
-            item = item,
-            nzbUrl = nzbUrl,
-            file = resolution.file,
-            servers = nntpServersList(prefs),
-            fallbackTitle = fallbackTitle,
-            packedLabel = resolution.packedLabel
+        // Stream candidates: (indexer, item-or-null, nzbUrl).
+        // (a) The item's own indexer, only when grabs are allowed
+        // there. (b) The same release resolved on other
+        // grab-enabled indexers by exact title — this is what
+        // makes a browse-only indexer (free tier, no grabs)
+        // playable: browse there, grab via NZBFinder.
+        data class Candidate(
+            val source: Indexer,
+            val item: NzbItem?,
+            val url: String
         )
+        val candidates = mutableListOf<Candidate>()
+        val ownGrabbable = indexer.grabEnabled &&
+            indexer.apiKey.trim().isNotEmpty()
+        if (ownGrabbable) {
+            candidates.add(Candidate(indexer, itemByRef[refKey], nzbUrl))
+        }
+        var resolvedVia = 0
+        if (releaseTitle.isNotEmpty()) {
+            val resolved = resolveViaOtherIndexers(
+                prefs, indexer.id, releaseTitle, releaseSize
+            )
+            for ((other, otherItem) in resolved) {
+                if (candidates.size >= MAX_SEARCH_STREAMS) break
+                candidates.add(
+                    Candidate(other, otherItem, otherItem.nzbUrl)
+                )
+                resolvedVia++
+            }
+        }
+        if (candidates.isEmpty()) {
+            return empty(
+                if (!indexer.grabEnabled) {
+                    "no grab-capable indexer has this release"
+                } else {
+                    "indexer key missing"
+                }
+            )
+        }
+
+        // Resolve/classify each candidate NZB in parallel. He
+        // tapped this exact release: packed ones are returned
+        // labelled rather than hidden. Same stream shape as the
+        // Bridge addon (name/title/nzbUrl/fileIdx when resolved/
+        // servers; never fileMustInclude), labelled by indexer.
+        val servers = nntpServersList(prefs)
+        val resolveFutures = candidates.map { candidate ->
+            resolvePool.submit(object : Callable<NzbResolution> {
+                override fun call(): NzbResolution =
+                    resolveNzbFile(candidate.url)
+            })
+        }
+        val streams = JSONArray()
+        candidates.forEachIndexed { i, candidate ->
+            val resolution = try {
+                resolveFutures[i].get(35, TimeUnit.SECONDS)
+            } catch (e: Exception) {
+                NzbResolution(null, NzbKind.FETCH_FAILED)
+            }
+            streams.put(
+                streamJson(
+                    name = candidate.source.name,
+                    item = candidate.item,
+                    nzbUrl = candidate.url,
+                    file = resolution.file,
+                    servers = servers,
+                    fallbackTitle = fallbackTitle,
+                    packedLabel = resolution.packedLabel
+                )
+            )
+        }
         return SearchStreamResult(
-            JSONObject().put("streams", JSONArray(listOf(stream)))
+            JSONObject().put("streams", streams),
+            resolvedVia = resolvedVia
         )
+    }
+
+    /** Normalized exact-title key: letters/digits only, lowercase. */
+    internal fun exactTitleKey(title: String): String =
+        title.lowercase().filter { it.isLetterOrDigit() }
+
+    /**
+     * Rank one indexer's hits for cross-indexer resolution: keep
+     * only relevance-floor survivors, prefer exact title match,
+     * then closest size, then relevance score. At most [limit].
+     */
+    internal fun rankResolvedItems(
+        releaseTitle: String,
+        releaseSize: Long,
+        items: List<NzbItem>,
+        limit: Int = 2
+    ): List<NzbItem> {
+        val terms = Relevance.terms(releaseTitle)
+        val required = Relevance.requiredMatches(terms.size)
+        val exactKey = exactTitleKey(releaseTitle)
+        return items
+            .map { item ->
+                Triple(
+                    item,
+                    Relevance.matchedCount(terms, item.title),
+                    exactTitleKey(item.title) == exactKey &&
+                        exactKey.isNotEmpty()
+                )
+            }
+            .filter { it.third || it.second >= required }
+            .sortedWith(
+                compareByDescending<Triple<NzbItem, Int, Boolean>> { it.third }
+                    .thenBy {
+                        if (releaseSize > 0 && it.first.size > 0) {
+                            kotlin.math.abs(it.first.size - releaseSize)
+                        } else {
+                            Long.MAX_VALUE
+                        }
+                    }
+                    .thenByDescending { it.second }
+                    .thenByDescending { it.first.size }
+            )
+            .take(limit)
+            .map { it.first }
+    }
+
+    /**
+     * Find the same release on other grab-enabled indexers:
+     * title-cleaned query variants (most specific first, stop at
+     * first hits), relevance floor, exact title/size preferred.
+     * Parallel under one deadline; results cache 15 minutes per
+     * title+size; searchIndexer cache/cooldowns apply throughout.
+     */
+    private fun resolveViaOtherIndexers(
+        prefs: Prefs,
+        ownSourceId: String,
+        releaseTitle: String,
+        releaseSize: Long
+    ): List<Pair<Indexer, NzbItem>> {
+        val others = prefs.grabIndexers().filter { it.id != ownSourceId }
+        if (others.isEmpty()) return emptyList()
+        val cacheKey = exactTitleKey(releaseTitle) + "|" + releaseSize
+        resolutionCache[cacheKey]?.let { (at, resolved) ->
+            if (System.currentTimeMillis() - at < RESOLUTION_CACHE_MS) {
+                return resolved.filter { it.first.id != ownSourceId }
+            }
+        }
+        val queries = cleanTitle(releaseTitle).take(2)
+            .ifEmpty { listOf(releaseTitle) }
+        val futures = others.map { other ->
+            ioPool.submit(object : Callable<List<Pair<Indexer, NzbItem>>> {
+                override fun call(): List<Pair<Indexer, NzbItem>> {
+                    for (query in queries) {
+                        val outcome = searchIndexer(
+                            other, query,
+                            category = "",
+                            addon = "search",
+                            updateStatus = false
+                        )
+                        if (outcome.rateLimited) break
+                        val ranked = rankResolvedItems(
+                            releaseTitle, releaseSize, outcome.items
+                        )
+                        if (ranked.isNotEmpty()) {
+                            return ranked.map { other to it }
+                        }
+                    }
+                    return emptyList()
+                }
+            })
+        }
+        val deadlineNs = System.nanoTime() +
+            RESOLUTION_DEADLINE_MS * 1_000_000L
+        val resolved = mutableListOf<Pair<Indexer, NzbItem>>()
+        for (future in futures) {
+            val remainingMs =
+                (deadlineNs - System.nanoTime()) / 1_000_000L
+            if (remainingMs <= 0) {
+                future.cancel(true)
+                continue
+            }
+            try {
+                resolved.addAll(
+                    future.get(remainingMs, TimeUnit.MILLISECONDS)
+                )
+            } catch (e: Exception) {
+                future.cancel(true)
+            }
+        }
+        // Exact matches first across indexers, then closest size.
+        val exactKey = exactTitleKey(releaseTitle)
+        val sorted = resolved.sortedWith(
+            compareByDescending<Pair<Indexer, NzbItem>> {
+                exactTitleKey(it.second.title) == exactKey
+            }.thenBy {
+                if (releaseSize > 0 && it.second.size > 0) {
+                    kotlin.math.abs(it.second.size - releaseSize)
+                } else {
+                    Long.MAX_VALUE
+                }
+            }
+        )
+        if (resolutionCache.size > 500) resolutionCache.clear()
+        resolutionCache[cacheKey] = System.currentTimeMillis() to sorted
+        return sorted
     }
 
     private fun b64url(s: String): String =
@@ -3267,6 +3463,7 @@ object BridgeLogic {
             info.put("bridgeEnabled", indexer.bridgeEnabled)
             info.put("bridgeCategory", indexer.bridgeCategory.trim())
             info.put("browseEnabled", indexer.browseEnabled)
+            info.put("grabEnabled", indexer.grabEnabled)
             // The search below tests the Search-addon configuration.
             info.put("category", indexer.searchCategory.trim())
             val apiBase = indexer.apiUrl.trim().trimEnd('/')

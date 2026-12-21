@@ -278,7 +278,12 @@ object SettingsTransfer {
                     bridgeEnabled = requiredBoolean(o, "bridgeEnabled"),
                     bridgeCategory = requiredString(o, "bridgeCategory", maxLength = 100),
                     // Absent in pre-1.5.0 exports: browse defaults on.
-                    browseEnabled = optionalBoolean(o, "browseEnabled", true)
+                    browseEnabled = optionalBoolean(o, "browseEnabled", true),
+                    // Absent in older exports: grabs default on,
+                    // except the browse-only DrunkenSlug preset.
+                    grabEnabled = optionalBoolean(
+                        o, "grabEnabled", id != "drunkenslug"
+                    )
                 )
             )
         }

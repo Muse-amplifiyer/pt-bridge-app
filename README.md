@@ -2,7 +2,8 @@
 
 An Android app that hosts **two Stremio addons** on a spare phone at home —
 no cloud service. Both run at the same time from the one app, and both
-search your Usenet indexers (NZBFinder, Usenet-Crawler, Althub, or any
+search your Usenet indexers (NZBFinder, Usenet-Crawler, Althub,
+DrunkenSlug, or any
 Newznab indexer you add) plus, optionally, Easynews itself:
 
 1. **PT Bridge (local)** — provides Usenet streams for items from your
@@ -33,7 +34,8 @@ but category `6000` is not available on Althub; see below.)
    and install it (allow "install unknown apps" for your browser if asked).
    Updates install over the top; your settings and token carry over.
 2. Open **PT Bridge** and set up:
-   - **Indexers** — NZBFinder, Usenet-Crawler and Althub are all listed
+   - **Indexers** — NZBFinder, Usenet-Crawler, Althub and DrunkenSlug
+     are all listed
      on the main screen. Paste each one's API key in its row, then set
      it up **per addon**: the **Search addon** sub-row (switch +
      category; default category blank = all categories), the
@@ -41,14 +43,23 @@ but category `6000` is not available on Althub; see below.)
      the **Browse catalog** switch (on by default once a key is set;
      the indexer's category tree is loaded from its `t=caps` and
      cached for a day, with the standard category tree as fallback
-     until caps answers). Then **Save settings**. Each sub-row has
+     until caps answers), and the **Grab NZBs** switch (whether
+     streams may grab from that indexer; on by default, except
+     DrunkenSlug, which starts browse/search-only for its free
+     tier). Then **Save settings**. Each sub-row has
      its own status line showing that addon's last outcome, so a zero
      in one addon never masks the other. Changing the Browse switch
      changes the Usenet Search manifest — restart the client or
      remove and re-add that addon once. Updating from an older
      version keeps your keys and URLs; both switches start from your
      old single switch, Search category starts blank, PT Bridge
-     category starts at `6000`, Browse starts on.
+     category starts at `6000`, Browse starts on, Grab starts on
+     (DrunkenSlug starts browse-only). When a tapped search/browse
+     release's own indexer has Grab off — or as extra options
+     alongside it — the same release is resolved on your other
+     grab-enabled indexers by exact title and those streams are
+     offered, labelled by indexer. Browse DrunkenSlug, play via
+     NZBFinder.
      **Category `6000` is not available on Althub** (its categories
      are Console/Movies/Audio/PC/TV/Books), so its PT Bridge searches
      return zero — leave Althub's PT Bridge switch off; Search with
@@ -127,7 +138,10 @@ but category `6000` is not available on Althub; see below.)
      indexer has one), and scroll the grid — it pages through that
      category's latest releases, newest first, tap to play. Pages
      cache for 15 minutes; browsing respects the same rate-limit
-     cooldown as search.
+     cooldown as search. If that indexer's **Grab NZBs** switch is
+     off (DrunkenSlug free tier), tapping a release resolves the
+     same title on your grab-enabled indexers and plays from
+     there.
    - **Bridge**: open an item from either source addon → Usenet
      streams from every enabled indexer appear, named by indexer,
      alongside that addon's own streams.

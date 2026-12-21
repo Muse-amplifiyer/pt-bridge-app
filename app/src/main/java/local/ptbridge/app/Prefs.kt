@@ -26,7 +26,12 @@ data class Indexer(
     // Browse catalog (category tree in Discover/Home). Default ON
     // for every indexer; the catalog is only declared once the
     // indexer has a key, and the user can switch it off per indexer.
-    var browseEnabled: Boolean = true
+    var browseEnabled: Boolean = true,
+    // Whether NZBs may be grabbed from this indexer. Browse/search
+    // work regardless; a browse-only indexer (free tier with no
+    // grabs) has this off and its releases resolve via other
+    // grab-enabled indexers at stream time.
+    var grabEnabled: Boolean = true
 ) {
     /** Built-in presets are always shown; they can be disabled, not deleted. */
     val isPreset: Boolean get() = id in PRESET_IDS
@@ -46,11 +51,12 @@ data class Indexer(
         o.put("bridgeEnabled", bridgeEnabled)
         o.put("bridgeCategory", bridgeCategory)
         o.put("browseEnabled", browseEnabled)
+        o.put("grabEnabled", grabEnabled)
         return o
     }
 
     companion object {
-        val PRESET_IDS = setOf("nzbfinder", "crawler", "althub")
+        val PRESET_IDS = setOf("nzbfinder", "crawler", "althub", "drunkenslug")
 
         fun fromJson(o: JSONObject): Indexer? {
             val id = o.optString("id").trim()
@@ -79,7 +85,14 @@ data class Indexer(
                     o.optString("bridgeCategory", "6000")
                 } else "6000",
                 // Absent in pre-1.5.0 settings: browse defaults on.
-                browseEnabled = o.optBoolean("browseEnabled", true)
+                browseEnabled = o.optBoolean("browseEnabled", true),
+                // Absent in older settings: grabs default on,
+                // except the browse-only DrunkenSlug preset.
+                grabEnabled = if (o.has("grabEnabled")) {
+                    o.optBoolean("grabEnabled", true)
+                } else {
+                    id != "drunkenslug"
+                }
             )
         }
 
@@ -91,7 +104,19 @@ data class Indexer(
             // 6000 for every preset. Althub has no 6000 category, so
             // its bridge searches will explain that in the status line
             // if enabled; it is not silently special-cased.
-            Indexer("althub", "Althub", "https://api.althub.co.za/api", "")
+            Indexer("althub", "Althub", "https://api.althub.co.za/api", ""),
+            // Browse-only by default: the free tier browses and
+            // searches but cannot grab NZBs, so streams for its
+            // releases resolve via other grab-enabled indexers.
+            // Search stays optional (off until switched on).
+            Indexer(
+                id = "drunkenslug",
+                name = "DrunkenSlug",
+                apiUrl = "https://drunkenslug.com/api",
+                apiKey = "",
+                browseEnabled = true,
+                grabEnabled = false
+            )
         )
     }
 }
@@ -314,7 +339,8 @@ class Prefs(context: Context) {
         set(value) = sp.edit().putBoolean(KEY_ENABLED, value).apply()
 
     /**
-     * The indexer list. All presets (NZBFinder, Usenet-Crawler, Althub)
+     * The indexer list. All presets (NZBFinder, Usenet-Crawler,
+     * Althub, DrunkenSlug)
      * are always present as rows on the main screen — missing ones are
      * merged back in disabled, so a preset is never hidden behind an
      * "Add" flow (presets are disabled, not deleted). First run after
@@ -368,14 +394,23 @@ class Prefs(context: Context) {
         it.searchEnabled && usable(it)
     }
 
-    /** Indexers enabled for the PT Bridge addon. */
+    /**
+     * Indexers enabled for the PT Bridge addon. Grab-disabled
+     * indexers are excluded: Bridge streams are NZB grabs, so a
+     * browse-only indexer must never be a stream source there.
+     */
     fun bridgeIndexers(): List<Indexer> = indexers().filter {
-        it.bridgeEnabled && usable(it)
+        it.bridgeEnabled && it.grabEnabled && usable(it)
     }
 
     /** Indexers whose browse catalog is declared in the manifest. */
     fun browseIndexers(): List<Indexer> = indexers().filter {
         it.browseEnabled && usable(it)
+    }
+
+    /** Indexers NZBs may be grabbed from (cross-indexer resolution). */
+    fun grabIndexers(): List<Indexer> = indexers().filter {
+        it.grabEnabled && usable(it)
     }
 
     /** Indexers enabled for either addon and actually usable. */

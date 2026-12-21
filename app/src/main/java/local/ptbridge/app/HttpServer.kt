@@ -342,7 +342,14 @@ class HttpServer(
                 } else {
                     ""
                 }
-                LogBuffer.add("search stream -> $count streams$reason")
+                val resolved = if (result.resolvedVia > 0) {
+                    " (resolved via ${result.resolvedVia} other indexer(s))"
+                } else {
+                    ""
+                }
+                LogBuffer.add(
+                    "search stream -> $count streams$reason$resolved"
+                )
                 respond(
                     socket, 200, "application/json",
                     result.body.toString(), headOnly

@@ -244,4 +244,71 @@ class BrowseCatalogTest {
         legacy.remove("browseEnabled")
         assertEquals(true, Indexer.fromJson(legacy)?.browseEnabled)
     }
+
+    @Test
+    fun drunkenSlugPresetIsBrowseOnly() {
+        val presets = Indexer.presets().associateBy { it.id }
+        val ds = presets["drunkenslug"]
+        assertTrue(ds != null)
+        assertEquals("https://drunkenslug.com/api", ds!!.apiUrl)
+        assertTrue(ds.browseEnabled)
+        assertFalse(ds.grabEnabled)
+        assertFalse(ds.searchEnabled)
+        assertFalse(ds.bridgeEnabled)
+        // Existing presets keep grabbing by default.
+        assertTrue(presets["nzbfinder"]!!.grabEnabled)
+        assertTrue(presets["crawler"]!!.grabEnabled)
+        assertTrue(presets["althub"]!!.grabEnabled)
+    }
+
+    @Test
+    fun grabToggleMigrationDefaults() {
+        val ds = Indexer.presets().first { it.id == "drunkenslug" }
+        val dsLegacy = ds.toJson()
+        dsLegacy.remove("grabEnabled")
+        assertEquals(false, Indexer.fromJson(dsLegacy)?.grabEnabled)
+        val finder = Indexer.presets().first { it.id == "nzbfinder" }
+        val finderLegacy = finder.toJson()
+        finderLegacy.remove("grabEnabled")
+        assertEquals(true, Indexer.fromJson(finderLegacy)?.grabEnabled)
+        // Explicit value round-trips both ways.
+        ds.grabEnabled = true
+        assertEquals(true, Indexer.fromJson(ds.toJson())?.grabEnabled)
+    }
+
+    @Test
+    fun rankResolvedPrefersExactTitleAndClosestSize() {
+        fun item(title: String, size: Long) = BridgeLogic.NzbItem(
+            title = title,
+            guid = title,
+            nzbUrl = "https://example.invalid/$title",
+            size = size,
+            pubDate = "",
+            category = ""
+        )
+        val release = "Studio.26.12.12.Performer.Name.Scene.Title.XXX.1080p.HEVC.x265.PRT"
+        val ranked = BridgeLogic.rankResolvedItems(
+            release,
+            1_000_000_000L,
+            listOf(
+                item("Completely.Different.Release.1080p", 1_000_000_000L),
+                item(
+                    "Studio.26.12.12.Performer.Name.Scene.Title.XXX.720p.PRT",
+                    500_000_000L
+                ),
+                item(release, 1_050_000_000L),
+                item(release, 1_000_000_000L)
+            )
+        )
+        // Exact title first, closest size among exact matches;
+        // wrong-title item filtered out entirely.
+        assertEquals(2, ranked.size)
+        assertEquals(1_000_000_000L, ranked[0].size)
+        assertEquals(1_050_000_000L, ranked[1].size)
+        assertEquals(release, ranked[0].title)
+        assertEquals(
+            BridgeLogic.exactTitleKey(release),
+            BridgeLogic.exactTitleKey(ranked[0].title)
+        )
+    }
 }

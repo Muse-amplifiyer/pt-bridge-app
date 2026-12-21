@@ -297,6 +297,11 @@ class MainActivity : Activity() {
                 "switch/category, Save settings. Changing the Browse " +
                 "switch changes the manifest — restart the client or " +
                 "remove and re-add the Usenet Search addon once. " +
+                "The Grab NZBs switch controls whether streams may " +
+                "grab from that indexer; off means browse/search " +
+                "only and its releases resolve via other " +
+                "grab-enabled indexers when tapped (DrunkenSlug " +
+                "starts that way for its free tier). " +
                 "Status lines show each addon's last outcome " +
                 "separately. Category 6000 is not available on " +
                 "Althub, so its PT Bridge searches return zero — " +
@@ -534,7 +539,8 @@ class MainActivity : Activity() {
 
     /**
      * Every indexer is a visible row on the main screen — presets
-     * (NZBFinder, Usenet-Crawler, Althub) always, customs as added.
+     * (NZBFinder, Usenet-Crawler, Althub, DrunkenSlug) always,
+     * customs as added.
      * Each row: name + Edit/Delete, inline API key, then one sub-row
      * per addon (Search / PT Bridge) with its own toggle, category
      * field and status line. Inline fields are read back by
@@ -763,6 +769,53 @@ class MainActivity : Activity() {
             indexerBrowseStatusTexts[indexer.id] = browseStatusText
             block.addView(browseStatusText)
 
+            // Line 6: grab toggle. Off = browse/search only;
+            // streams resolve via other grab-enabled indexers.
+            val grabRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val grabLabel = TextView(this).apply {
+                text = "Grab NZBs"
+                textSize = 13f
+            }
+            grabRow.addView(
+                grabLabel,
+                LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                )
+            )
+            val grabToggle = Switch(this)
+            grabToggle.isChecked = indexer.grabEnabled
+            grabToggle.setOnCheckedChangeListener { _, isChecked ->
+                saveInlineIndexerFields()
+                val list = prefs.indexers().toMutableList()
+                list.firstOrNull { it.id == indexer.id }?.let {
+                    it.grabEnabled = isChecked
+                }
+                prefs.saveIndexers(list)
+                if (!isChecked) {
+                    toast(
+                        "${indexer.name} is browse/search only — " +
+                            "streams resolve via other indexers"
+                    )
+                }
+            }
+            grabRow.addView(grabToggle)
+            block.addView(grabRow)
+
+            if (indexer.id == "drunkenslug") {
+                val dsNote = TextView(this).apply {
+                    text = "Browse/search only on the free tier — " +
+                        "streams resolve via other indexers. Paste " +
+                        "your API key, keep Browse on, and its " +
+                        "categories appear in Discover/Home."
+                    textSize = 12f
+                    alpha = 0.8f
+                }
+                block.addView(dsNote)
+            }
+
             if (indexer.id == "althub") {
                 val althubNote = TextView(this).apply {
                     text = "Category 6000 is not available on this " +
@@ -984,6 +1037,12 @@ class MainActivity : Activity() {
             setPadding(0, dp(8), 0, 0)
         }
         layout.addView(browseSwitch)
+        val grabSwitch = Switch(this).apply {
+            text = "Grab NZBs from this indexer"
+            isChecked = existing?.grabEnabled ?: true
+            setPadding(0, dp(8), 0, 0)
+        }
+        layout.addView(grabSwitch)
 
         val scroll = ScrollView(this)
         scroll.addView(layout)
@@ -1009,6 +1068,7 @@ class MainActivity : Activity() {
                         this.bridgeCategory = bridgeCategoryField.text.toString().trim()
                         this.bridgeEnabled = bridgeSwitch.isChecked
                         this.browseEnabled = browseSwitch.isChecked
+                        this.grabEnabled = grabSwitch.isChecked
                     }
                 } else {
                     list.add(
@@ -1021,7 +1081,8 @@ class MainActivity : Activity() {
                             searchCategory = searchCategoryField.text.toString().trim(),
                             bridgeEnabled = bridgeSwitch.isChecked,
                             bridgeCategory = bridgeCategoryField.text.toString().trim(),
-                            browseEnabled = browseSwitch.isChecked
+                            browseEnabled = browseSwitch.isChecked,
+                            grabEnabled = grabSwitch.isChecked
                         )
                     )
                 }
